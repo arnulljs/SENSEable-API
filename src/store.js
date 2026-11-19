@@ -652,14 +652,21 @@ function findActuator(node, idOrPort) {
 
 // Insert a downward command as it's published, so the ack can later find it by
 // cid. Returns the cache record.
-export async function recordCommand(dev, envelope) {
+// `issuer` = { name, role, via } for the actuation history (migration 029):
+// who pressed the button, as far as this tier can tell. Commands this process
+// issues on its own (reconcile) default to via 'system'.
+export async function recordCommand(dev, envelope, issuer = {}) {
   const { rows } = await withTenant(dev._tenantUuid, (c) =>
     c.query(
-      `INSERT INTO commands(tenant_id, device_id, cid, action, mode, port, payload, status)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,'pending')
+      `INSERT INTO commands(tenant_id, device_id, cid, action, mode, port, payload, status,
+                            issued_by_name, issued_by_role, issued_via)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,'pending',$8,$9,$10)
        RETURNING command_id, created_at`,
       [dev._tenantUuid, dev._uuid, envelope.cid, envelope.action,
-       envelope.mode ?? null, envelope.port ?? null, JSON.stringify(envelope)]
+       envelope.mode ?? null, envelope.port ?? null, JSON.stringify(envelope),
+       issuer.name ? String(issuer.name).slice(0, 120) : null,
+       issuer.role ? String(issuer.role).slice(0, 40) : null,
+       issuer.via ?? 'system']
     ));
   const rec = {
     id: rows[0].command_id, cid: envelope.cid, tenantId: dev.tenantId,
@@ -675,7 +682,9 @@ export async function recordCommand(dev, envelope) {
 // Update a command's lifecycle status from an incoming ack. Returns the cache
 // record (with .action/.port) so ingest can reflect it on the actuator.
 async function findCommand(cid, node) {
-  let rec = store.commands.find((c) => c.cid === cid);
+  // Scoped to the acking node, cache included: a node must never close out
+  // another node's (or another organization's) command by quoting its cid.
+  let rec = store.commands.find((c) => c.cid === cid && (!node || c.deviceId === node.id));
   if (!rec && node) {
     rec = await loadCommandForNode(cid, node).catch((e) => {
       console.error('[store] command lookup failed:', e.message);
@@ -699,24 +708,53 @@ export async function markCommandDelivered(cid, node) {
   return rec;
 }
 
-export async function updateCommandStatus(cid, status, msg, terminal = false, node = null) {
+// Statuses that end a command. Once one is recorded, a late or re-delivered
+// non-terminal ack ('started' arriving after 'completed') must not reopen it.
+export const TERMINAL_ACKS = new Set(['completed', 'stopped', 'success', 'failed', 'error', 'expired']);
+
+// The node's act_ms (epoch ms of the output switching, firmware 2026-11-04) is
+// only kept when the node's clock is plausibly synced: a node without SNTP/RTC
+// time reports milliseconds since boot, which would make every on-time wrong.
+export function plausibleNodeMs(v, now = Date.now()) {
+  const n = Number(v);
+  if (!Number.isFinite(n)) return null;
+  return Math.abs(n - now) <= 86_400_000 ? Math.round(n) : null;
+}
+
+/**
+ * Record an ack against its command. Returns the cache record, whose .status is
+ * the EFFECTIVE status after the terminal guard (callers reflect that, not the
+ * raw ack, on the actuator).
+ */
+export async function updateCommandStatus(cid, status, msg, terminal = false, node = null, actMs = null) {
   const rec = await findCommand(cid, node);
-  if (rec) {
+  if (rec && !TERMINAL_ACKS.has(rec.status)) {
     rec.status = status;
     rec.msg = msg;
     if (terminal) rec.ackedAt = Date.now();
   }
   // Persist without blocking ingest. We know the tenant from the cache record;
   // if the command wasn't in cache (e.g. issued before restart), skip the DB.
+  // withTenant() is tracked, so the Lambda bridge waits for it (drainWrites).
   const t = rec ? store.tenants[rec.tenantId] : null;
   if (t) {
+    const nodeMs = plausibleNodeMs(actMs);
     withTenant(t.id, (c) =>
       c.query(
-        `UPDATE commands
-         SET status=$2, msg=$3, acked_at = CASE WHEN $4 THEN now() ELSE acked_at END,
-             published_at = coalesce(published_at, now())   -- any ACK = delivered; never re-send
+        `UPDATE commands SET
+           -- First terminal status wins; a non-terminal ack never reopens one.
+           status = CASE WHEN status::text = ANY($6::text[]) THEN status ELSE $2::actuator_ack END,
+           msg    = CASE WHEN status::text = ANY($6::text[]) THEN msg ELSE $3 END,
+           acked_at        = CASE WHEN $4 THEN coalesce(acked_at, now()) ELSE acked_at END,
+           -- Lifecycle timestamps for the actuation history (migration 029).
+           -- coalesce: a QoS 1 re-delivery keeps the first arrival.
+           started_at      = CASE WHEN $2 = 'started' THEN coalesce(started_at, now()) ELSE started_at END,
+           node_started_ms = CASE WHEN $2 = 'started' THEN coalesce(node_started_ms, $5) ELSE node_started_ms END,
+           ended_at        = CASE WHEN $4 THEN coalesce(ended_at, now()) ELSE ended_at END,
+           node_ended_ms   = CASE WHEN $4 THEN coalesce(node_ended_ms, $5) ELSE node_ended_ms END,
+           published_at    = coalesce(published_at, now())   -- any ACK = delivered; never re-send
          WHERE cid=$1`,
-        [cid, status, msg, terminal]
+        [cid, status, msg, terminal, nodeMs, [...TERMINAL_ACKS]]
       )).catch((e) => console.error('[store] persist ack failed:', e.message));
   }
   return rec ?? null;

@@ -88,7 +88,7 @@ export function corsOptions() {
     },
     credentials: true,
     methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
-    allowedHeaders: ['Content-Type', 'x-tenant-id', 'x-api-key'],
+    allowedHeaders: ['Content-Type', 'x-tenant-id', 'x-api-key', 'x-user-name', 'x-user-role'],
     maxAge: 600,
   };
 }

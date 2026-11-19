@@ -59,6 +59,16 @@
 //   LATENCY_SUPABASE_URL / LATENCY_SUPABASE_ANON  (the VITE_ ones)│ on hops ②③⑤;
 //   LATENCY_EMAIL / LATENCY_PASSWORD  a member of the nodes' org ┘ without them
 //                        only ① and ④ run
+//   LATENCY_EMAIL_2 / LATENCY_PASSWORD_2 … _9   more organizations: one member
+//                        login each. Every org's nodes then get ② ③ and the
+//                        health log; without --nodes, every node heard is pinged.
+//
+// HEALTH (every --health-s, default 60 s, from the same /api/devices reads):
+// one row per node in health.csv and the Health sheet: status as the dashboard
+// shows it, seconds since last seen, RSSI, uptime, free heap, interval, boards
+// online/total, ports enabled and their statuses, last reset and last outage.
+// The Nodes sheet rolls it up per node: availability, resets seen, min heap,
+// RSSI, plus that node's ping / one-way / database latency.
 
 import dotenv from 'dotenv';
 import mqtt from 'mqtt';
@@ -91,7 +101,12 @@ const OUT = path.resolve(arg('out', './latency-out'));
 const URL = E.LATENCY_MQTT_URL;
 const BASE = E.MQTT_TOPIC_BASE ?? 'usc/thesis';
 const API = E.LATENCY_API_BASE?.replace(/\/$/, '');
-const BACKEND = Boolean(API && E.LATENCY_SUPABASE_URL && E.LATENCY_SUPABASE_ANON && E.LATENCY_EMAIL && E.LATENCY_PASSWORD);
+// One login per organization: LATENCY_EMAIL/_PASSWORD, then _2 … _9.
+const ACCOUNTS = ['', '_2', '_3', '_4', '_5', '_6', '_7', '_8', '_9']
+  .map((k) => ({ email: E[`LATENCY_EMAIL${k}`], password: E[`LATENCY_PASSWORD${k}`], token: null, lastHealth: 0 }))
+  .filter((a) => a.email && a.password);
+const BACKEND = Boolean(API && E.LATENCY_SUPABASE_URL && E.LATENCY_SUPABASE_ANON && ACCOUNTS.length);
+const HEALTH_MS = Number(arg('health-s', '60')) * 1000;
 
 if (!URL || !E.LATENCY_MQTT_USERNAME || !E.LATENCY_MQTT_PASSWORD) {
   console.error('Set LATENCY_MQTT_URL, LATENCY_MQTT_USERNAME, LATENCY_MQTT_PASSWORD in .env.latency');
@@ -312,26 +327,31 @@ const apiPolls = [];          // { t1, ms, status, kind }
 const clockRows = [];         // /api/health samples
 const cmdRows = [];
 const deviceIds = new Map();  // nid → the dashboard's device id ('slug:NODE-…')
-let token = null;
+const deviceAcc = new Map();  // nid → the login (organization) that sees it
+const healthRows = [];
+const writeHealth = csv('health.csv', ['at_iso', 'org', 'nid', 'status', 'last_seen_age_s', 'comm', 'rssi',
+  'uptime_s', 'free_heap', 'interval_s', 'boards_online', 'boards_total', 'ports_enabled', 'ports_normal',
+  'ports_warning', 'ports_fault', 'ports_offline', 'last_reset', 'last_outage_cause', 'last_outage_at', 'last_outage_s']);
 let running = true;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-async function signIn() {
+async function signIn(acc) {
   const r = await fetch(`${E.LATENCY_SUPABASE_URL}/auth/v1/token?grant_type=password`, {
     method: 'POST',
     headers: { apikey: E.LATENCY_SUPABASE_ANON, 'content-type': 'application/json' },
-    body: JSON.stringify({ email: E.LATENCY_EMAIL, password: E.LATENCY_PASSWORD }),
+    body: JSON.stringify({ email: acc.email, password: acc.password }),
   });
   const j = await r.json().catch(() => ({}));
-  if (!j.access_token) throw new Error(`sign-in failed: ${j.error_description ?? j.msg ?? r.status}`);
-  token = j.access_token;
-  event('api_signed_in', E.LATENCY_EMAIL);
+  if (!j.access_token) throw new Error(`sign-in failed for ${acc.email}: ${j.error_description ?? j.msg ?? r.status}`);
+  acc.token = j.access_token;
+  event('api_signed_in', acc.email);
 }
 
 // One timed request. Supabase tokens last an hour: a 401 signs in again once.
-async function api(method, p, body, kind) {
+async function api(method, p, body, kind, acc = ACCOUNTS[0]) {
   for (let attempt = 0; attempt < 2; attempt++) {
-    if (!token) await signIn();
+    if (!acc.token) await signIn(acc);
+    const token = acc.token;
     const t1 = Date.now();
     let status = 0, json = null;
     try {
@@ -344,18 +364,20 @@ async function api(method, p, body, kind) {
     } catch (e) { status = 0; json = { error: e.message }; }
     const t4 = Date.now();
     if (kind) apiPolls.push({ t1, ms: t4 - t1, status, kind });
-    if (status === 401 && attempt === 0) { token = null; continue; }
+    if (status === 401 && attempt === 0) { acc.token = null; continue; }
     return { status, json, t1, t4 };
   }
 }
 
 // ③: poll the same read the dashboard uses; the first poll that shows a
 // window's reading is when it became visible through Vercel.
-async function pollDevices() {
-  const { status, json, t4 } = await api('GET', 'devices', null, 'GET /api/devices');
+async function pollDevices(acc) {
+  const { status, json, t4 } = await api('GET', 'devices', null, 'GET /api/devices', acc);
   if (status !== 200 || !Array.isArray(json)) return;
+  if (t4 - acc.lastHealth >= HEALTH_MS) { acc.lastHealth = t4; recordHealth(json, t4); }
   for (const d of json) {
     deviceIds.set(d.nodeId, d.id);
+    deviceAcc.set(d.nodeId, acc);
     for (const m of d.modules ?? []) for (const p of m.ports ?? []) for (const h of p.history ?? []) {
       if (!h.ts) continue;
       const row = byWindow.get(`${d.nodeId}|${Math.round(Date.parse(h.ts) / 1000)}`);
@@ -370,9 +392,34 @@ async function pollDevices() {
   for (const [k, row] of byWindow) {
     if (row.api_seen_ms != null) { byWindow.delete(k); continue; }
     if (now - row.recv_ms > DB_WAIT_MS) {
-      row.db = deviceIds.has(row.nid) ? 'not in database after 10 min (no enabled port?)' : 'node not in this org';
+      row.db = deviceIds.has(row.nid) ? 'not in database after 10 min (no enabled port?)' : 'node not in any signed-in org';
       byWindow.delete(k);
     }
+  }
+}
+
+// One health row per node, as the dashboard sees it right now.
+function recordHealth(devices, at) {
+  for (const d of devices) {
+    if (ONLY && !ONLY.has(d.nodeId)) continue;
+    const mods = d.modules ?? [];
+    const ports = mods.flatMap((m) => m.ports ?? []).filter((p) => p.status !== 'Disabled');
+    const n = (st) => ports.filter((p) => p.status === st).length;
+    const out = d.hwConfig?.lastDisconnect ?? null;
+    const row = {
+      at_iso: new Date(at).toISOString(), at_ms: at, org: d.tenantId, nid: d.nodeId, status: d.status,
+      last_seen_age_s: d.lastSeen ? Math.round((at - d.lastSeen) / 1000) : null,
+      comm: d.commMode ?? null, rssi: num(d.rssi), uptime_s: num(d.uptime), free_heap: num(d.freeHeap),
+      interval_s: d.tlmIntervalMs ? d.tlmIntervalMs / 1000 : null,
+      boards_online: mods.filter((m) => m.status !== 'offline').length, boards_total: mods.length,
+      ports_enabled: ports.length, ports_normal: n('Normal'), ports_warning: n('Warning'),
+      ports_fault: n('Fault'), ports_offline: n('Offline'),
+      last_reset: d.hwConfig?.reset ?? null,
+      last_outage_cause: out?.cause ?? null, last_outage_at: out?.at ?? null, last_outage_s: out?.offline_s ?? null,
+    };
+    healthRows.push(row);
+    if (healthRows.length > 100_000) healthRows.shift();
+    writeHealth(row);
   }
 }
 
@@ -394,12 +441,16 @@ const dbOffset = () => {
 };
 
 async function backendLoop() {
-  try { await signIn(); } catch (e) { event('api_disabled', e.message); return; }
+  const live = [];
+  for (const acc of ACCOUNTS) {
+    try { await signIn(acc); live.push(acc); } catch (e) { event('api_login_failed', e.message); }
+  }
+  if (!live.length) { event('api_disabled', 'no login worked'); return; }
   let lastClock = 0;
   while (running) {
     const t = Date.now();
     if (t - lastClock >= 60_000) { lastClock = t; await clockSample(); }
-    await pollDevices().catch((e) => event('poll_failed', e.message));
+    for (const acc of live) await pollDevices(acc).catch((e) => event('poll_failed', `${acc.email}: ${e.message}`));
     await sleep(Math.max(0, POLL_MS - (Date.now() - t)));
   }
 }
@@ -412,8 +463,9 @@ async function commandTest() {
   if (!deviceId) { event('cmd_test_skipped', `${nid} not found in /api/devices`); return; }
   event('cmd_test_start', `${CMD_N} commands to ${deviceId} ${CMD_ACT}, ${CMD_GAP_MS / 1000} s apart` +
         (CMD_DUR_MS ? `, each a timed ON of ${CMD_DUR_MS} ms` : ', alternating ON/OFF'));
+  const acc = deviceAcc.get(nid);
   const send = (state, dur = 0) => api('POST', 'commands',
-    { deviceId, action: 'actuate', actuatorId: CMD_ACT, mode: 'bin', state, dur }, 'POST /api/commands');
+    { deviceId, action: 'actuate', actuatorId: CMD_ACT, mode: 'bin', state, dur }, 'POST /api/commands', acc);
   let last = 0;
   for (let i = 0; i < CMD_N && running; i++) {
     const state = CMD_DUR_MS ? 1 : i % 2 === 0 ? 1 : 0;
@@ -427,7 +479,7 @@ async function commandTest() {
     const deadline = Date.now() + Math.max(CMD_GAP_MS, 90_000);
     while (Date.now() < deadline && running) {
       await sleep(1000);
-      const res = await api('GET', `commands?device=${encodeURIComponent(deviceId)}`, null, 'GET /api/commands');
+      const res = await api('GET', `commands?device=${encodeURIComponent(deviceId)}`, null, 'GET /api/commands', acc);
       const c = Array.isArray(res.json) ? res.json.find((x) => x.cid === row.cid) : null;
       if (c?.ackedAt) { row.api_ack_seen_ms = res.t4; row.db_acked_at_ms = c.ackedAt; row.final_status = c.status; break; }
     }
@@ -567,11 +619,38 @@ function buildReport() {
     nodes: ONLY ? [...ONLY] : [...nodes.keys()], ping_s: PING_MS / 1000, ping_qos: 0,
     ping_stale_after_ms: STALE_PING_MS, api_poll_s: POLL_MS / 1000,
     cmd_test: CMD_N ? `${CMD_N} × ${CMD_ACT}, ${CMD_GAP_MS / 1000} s apart${CMD_DUR_MS ? `, timed ${CMD_DUR_MS} ms` : ', ON/OFF'}` : 'off',
-    api: BACKEND ? API : 'off (no LATENCY_API_* settings)', laptop_ntp_synchronized: ntpSynced,
+    api: BACKEND ? API : 'off (no LATENCY_API_* settings)', logins: ACCOUNTS.map((a) => a.email).join(', '),
+    health_every_s: HEALTH_MS / 1000, laptop_ntp_synchronized: ntpSynced,
     supabase_clock_offset_ms: r1(off), units: 'milliseconds unless the column says otherwise',
   };
-  return { meta, counts, summary, telemetry: tlm, pings: pingRows, commands: cmds, clock: clockRows,
-           api_requests: apiPolls.slice(-50_000), events };
+  // Per node: availability from the health log, plus that node's latency.
+  const nids = [...new Set([...nodes.keys(), ...healthRows.map((h) => h.nid)])].sort();
+  const per = nids.map((nid) => {
+    const h = healthRows.filter((x) => x.nid === nid);
+    const up = h.filter((x) => x.status && x.status !== 'offline').length;
+    let resets = 0;
+    for (let i = 1; i < h.length; i++) if (h[i].uptime_s != null && h[i - 1].uptime_s != null && h[i].uptime_s < h[i - 1].uptime_s) resets++;
+    const pr = replies.filter((p) => p.nid === nid);
+    const sent = pingRows.filter((p) => p.nid === nid);
+    const tl = tlm.filter((t) => t.nid === nid && !t.after_reconnect);
+    const med = (a) => describe(a).median ?? null, p95 = (a) => describe(a).p95 ?? null;
+    return {
+      nid, org: h.at(-1)?.org ?? null, comm: h.at(-1)?.comm ?? null,
+      health_samples: h.length, availability_pct: h.length ? r1((100 * up) / h.length) : null,
+      resets_seen: resets, min_free_heap: h.length ? Math.min(...h.map((x) => x.free_heap ?? Infinity)) : null,
+      rssi_median: med(h.map((x) => x.rssi)), boards_total_last: h.at(-1)?.boards_total ?? null,
+      ports_enabled_last: h.at(-1)?.ports_enabled ?? null,
+      telemetry_rows: tl.length,
+      ping_sent: sent.length, ping_loss_pct: sent.length ? r1((100 * sent.filter((p) => p.outcome !== 'reply').length) / sent.length) : null,
+      ping_rtt_median_ms: med(pr.map((p) => p.rtt_ms)), ping_rtt_p95_ms: p95(pr.map((p) => p.rtt_ms)),
+      node_to_broker_median_ms: med(tl.map((t) => t.node_to_broker_ms)),
+      broker_to_db_median_ms: med(tl.map((t) => t.broker_to_db_ms)), broker_to_db_p95_ms: p95(tl.map((t) => t.broker_to_db_ms)),
+      broker_to_api_median_ms: med(tl.map((t) => t.broker_to_api_ms)),
+      clock_offset_median_ms: med(pr.map((p) => p.offset_ms)),
+    };
+  });
+  return { meta, counts, summary, nodes: per, telemetry: tlm, pings: pingRows, commands: cmds, clock: clockRows,
+           health: healthRows, api_requests: apiPolls.slice(-50_000), events };
 }
 
 function writeReport() {
@@ -591,6 +670,8 @@ function writeReport() {
   ];
   fs.writeFileSync(`${REPORT}.xlsx`, xlsx([
     { name: 'Summary', rows: summarySheet, widths: [8, 52, 8, 10, 10, 10, 10, 10, 10, 10, 18, 70] },
+    { name: 'Nodes', rows: table(rep.nodes) },
+    { name: 'Health', rows: table(rep.health.map(({ at_ms, ...h }) => h)) },
     { name: 'Telemetry', rows: table(rep.telemetry) },
     { name: 'Pings', rows: table(rep.pings) },
     { name: 'Commands', rows: table(rep.commands) },
@@ -670,6 +751,12 @@ function summary() {
       if (CMD_DUR_MS) console.log(`    auto-off error       ${show('5k')}`);
     }
   }
+  // One line per node: is it up, and how is it doing.
+  for (const n of rep.nodes) {
+    console.log(`  ${n.nid.padEnd(13)} ${String(n.org ?? '?').padEnd(16)} ${String(n.comm ?? '').padEnd(5)} ` +
+      `avail ${n.availability_pct ?? '—'}%  ping ${n.ping_rtt_median_ms ?? '—'} ms (loss ${n.ping_loss_pct ?? '—'}%)  ` +
+      `→DB ${n.broker_to_db_median_ms ?? '—'} ms  heap≥${Number.isFinite(n.min_free_heap) ? n.min_free_heap : '—'}  resets ${n.resets_seen}`);
+  }
   console.log(`  report: ${REPORT}.xlsx\n`);
 }
 setInterval(summary, 60_000);
@@ -699,6 +786,7 @@ if (DURATION_MS > 0) setTimeout(stop, DURATION_MS);
 console.log(`Listening as ${clientId}; writing to ${OUT}. Ctrl-C to stop.`);
 console.log(BACKEND ? `Backend hops on: ${API}, polling every ${POLL_MS / 1000} s.`
                     : 'Backend hops off: set LATENCY_API_BASE, LATENCY_SUPABASE_URL, LATENCY_SUPABASE_ANON, LATENCY_EMAIL, LATENCY_PASSWORD to measure Lambda, database and Vercel.');
+if (BACKEND) console.log(`Organizations (one login each): ${ACCOUNTS.map((a) => a.email).join(', ')}; health every ${HEALTH_MS / 1000} s.`);
 if (BACKEND) {
   backendLoop().catch((e) => event('backend_failed', e.message));
   if (CMD_N) commandTest().catch((e) => event('cmd_test_failed', e.message));

@@ -456,6 +456,11 @@ export async function ingestAck(pkt) {
   // so the dashboard can say "try again" instead of a generic failure.
   let status = String(pkt.status ?? '').toLowerCase();
   if (status === 'failed' && /expired/i.test(text ?? '')) status = 'expired';
+  // Anything outside the frozen vocabulary cannot be stored (actuator_ack enum)
+  // and would otherwise fail the UPDATE silently. Say so instead.
+  if (!ACK_OK.has(status) && !ACK_FAIL.has(status)) {
+    return { ok: false, error: `unknown ack status '${pkt.status}' for cid '${pkt.cid}'` };
+  }
   const terminal = ACK_TERMINAL.has(status);
 
   // "Command already executed; redelivery ignored" (handover 3.1) arrives as
@@ -469,12 +474,17 @@ export async function ingestAck(pkt) {
   }
 
   // 1. Update the command record (fire-and-forget persistence).
-  const cmd = await updateCommandStatus(pkt.cid, status, text, terminal, node);
+  // act_ms = when the node switched the output (firmware 2026-11-04): the
+  // actuation history's on-time comes from it.
+  const cmd = await updateCommandStatus(pkt.cid, status, text, terminal, node, pkt.act_ms);
 
   // 2. Reflect on the target actuator, if this ack is for an actuate command.
+  // Not when the command had already ended: a late 'started' (out of order, or
+  // a re-delivery) would otherwise show a finished output as running again.
   let actuator = null;
   const action = pkt.action ?? cmd?.action;
-  if (action === 'actuate' && cmd?.port != null) {
+  const stale = cmd && cmd.status !== status;
+  if (action === 'actuate' && cmd?.port != null && !stale) {
     const patch = { status };
     if (ACK_GROUNDED.has(status)) patch.state = 0; // timed run ended / stopped
     actuator = setActuatorAck(node, cmd.port, patch);

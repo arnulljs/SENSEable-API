@@ -14,7 +14,9 @@
 //                           NODE-TENANT-OVERRIDE: bench-only node -> tenant pin.
 
 import { Router } from 'express';
-import { adminPool } from '../db/pool.js';
+import crypto from 'node:crypto';
+import { adminPool, withTenant } from '../db/pool.js';
+import { readActuations } from './actuations.js';
 import {
   store, projectDevices,
   markNotificationRead, markAllNotificationsRead,
@@ -40,6 +42,14 @@ export const router = Router();
 
 function tenantOf(req) {
   return req.get('x-tenant-id') || req.query.tenant || null;
+}
+
+// A header the dashboard URI-encodes (names may be non-ASCII, which fetch()
+// refuses to put in a header as-is). Malformed encoding → taken literally.
+function headerText(req, name) {
+  const v = req.get(name);
+  if (!v) return null;
+  try { return decodeURIComponent(v); } catch { return v; }
 }
 
 const wrap = (fn) => (req, res) =>
@@ -348,8 +358,15 @@ router.post('/commands', wrap(async (req, res) => {
     return res.status(400).json({ error: e.message });
   }
 
-  // Log the command (cid) so the ack can correlate back to it.
-  const record = await recordCommand(dev, envelope);
+  // Log the command (cid) so the ack can correlate back to it, with who sent
+  // it for the actuation history. The edge has no per-user sign-in (it trusts
+  // x-tenant-id on the LAN), so the name is what the dashboard reports and is
+  // marked via 'edge'; the cloud tier takes it from the verified session.
+  const record = await recordCommand(dev, envelope, {
+    name: headerText(req, 'x-user-name'),
+    role: headerText(req, 'x-user-role'),
+    via: 'edge',
+  });
 
   // Optimistically reflect an actuate on its actuator (last_ack='pending').
   if (action === 'actuate') {
@@ -432,6 +449,20 @@ router.get('/readings', wrap(async (req, res) => {
   }
 }));
 
+// --- Actuation history (mirror of SENSEable/api/_read.js readActuations) -----
+// Tenant-scoped through RLS (withTenant), like the cloud tier: the database
+// function does the work and the policy decides what this org may see.
+router.get('/actuations', wrap(async (req, res) => {
+  const t = store.tenants[tenantOf(req) ?? ''];
+  if (!t) return res.status(400).json({ error: 'x-tenant-id (organization) is required' });
+  try {
+    res.json(await withTenant(t.id, (c) => readActuations(c, req.query)));
+  } catch (e) {
+    if (e.status) return res.status(e.status).json({ error: e.message });
+    throw e;
+  }
+}));
+
 router.get('/commands', (req, res) => {
   const t = tenantOf(req);
   const dev = req.query.device;
@@ -485,6 +516,41 @@ router.delete('/node-assignments/:nodeId', wrap(async (req, res) => {
 }));
 
 // --- Ops --------------------------------------------------------------------
+// ── On-site sign-in (offline) ───────────────────────────────────────────────
+// The dashboard signs in with Supabase Auth, which needs the internet. During an
+// outage the copy of the app this server hosts (STATIC_DIR) is the only
+// dashboard left, and nobody could sign in to it. This lets someone on the site
+// network in with a password kept in THIS server's .env (LOCAL_LOGIN_PASSWORD).
+//
+// Edge only, by construction: the cloud API (Vercel) has no such route, and
+// every cloud request needs a Supabase token, so a session made here is worth
+// nothing there. Off unless LOCAL_LOGIN_PASSWORD is set. It grants no more than
+// this server already allows: the edge API trusts x-tenant-id on the LAN.
+const localLoginPassword = () => process.env.LOCAL_LOGIN_PASSWORD || '';
+const sha = (s) => crypto.createHash('sha256').update(String(s)).digest();
+
+router.get('/local-login', (_req, res) => {
+  if (!localLoginPassword()) return res.json({ enabled: false, orgs: [] });
+  const orgs = Object.values(store.tenants)
+    .map((t) => ({ slug: t.slug, name: t.name ?? t.slug }))
+    .sort((a, b) => a.name.localeCompare(b.name));
+  res.json({ enabled: true, orgs });
+});
+
+router.post('/local-login', (req, res) => {
+  const expected = localLoginPassword();
+  if (!expected) return res.status(404).json({ error: 'on-site sign-in is not enabled on this server' });
+  const { org, password } = req.body ?? {};
+  // Hash both sides so the compare is constant-time whatever the lengths.
+  if (!crypto.timingSafeEqual(sha(password ?? ''), sha(expected))) {
+    logSecurityEvent('bad_local_login', req);
+    return res.status(401).json({ error: 'Incorrect on-site password.' });
+  }
+  const t = store.tenants[String(org ?? '')];
+  if (!t) return res.status(404).json({ error: `no organization '${org}' on this server` });
+  res.json({ ok: true, slug: t.slug, name: t.name ?? t.slug, tenantId: t.id, role: 'designer' });
+});
+
 router.get('/health', (_req, res) => {
   // MQTT state is included because "the dashboard is frozen" has two very
   // different causes — the broker link is down, or the node stopped publishing —

@@ -106,6 +106,14 @@ const cloudPool = new Pool({
   // Cloud is across the WAN; fail fast rather than hanging a whole pass.
   connectionTimeoutMillis: 15_000,
   idleTimeoutMillis: 10_000,
+  // When the site's internet drops mid-pass, packets stop with no RST, so a
+  // query in flight (or one sent on a pooled socket that silently died) waits
+  // forever, the pass never ends, and every tick after it is skipped until the
+  // worker is restarted. query_timeout fails it instead; keepAlive lets the OS
+  // notice dead sockets. The next pass resumes from the watermark.
+  query_timeout: Number(process.env.SYNC_QUERY_TIMEOUT_MS ?? 60_000),
+  keepAlive: true,
+  keepAliveInitialDelayMillis: 10_000,
 });
 
 const log = (...a) => console.log(new Date().toISOString(), ...a);
@@ -271,9 +279,12 @@ async function push(table, rows, meta, mode, opts = {}) {
     return result.rowCount ?? 0;
   } catch (err) {
     await client.query('ROLLBACK').catch(() => {});
+    client.broken = err;
     throw err;
   } finally {
-    client.release();
+    // A client whose query failed (e.g. timed out on a dead link) is destroyed,
+    // not handed back to the pool for the next pass to hang on.
+    client.release(client.broken);
   }
 }
 
@@ -517,9 +528,10 @@ async function syncDeletions(src = localPool, dest = cloudPool) {
         applied += res.rowCount ?? 0;
       } catch (err) {
         await c.query('ROLLBACK').catch(() => {});
+        c.broken = err;
         throw err;
       } finally {
-        c.release();
+        c.release(c.broken);
       }
     }
     done.push(r.id);
