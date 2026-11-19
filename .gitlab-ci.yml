@@ -1,7 +1,7 @@
 # Claude Code in GitLab CI/CD (beta; integration maintained by GitLab).
 # Add this as .gitlab-ci.yml at the repo root — one copy in each repo
 # (usc-senseable/senseable and usc-senseable/senseable-api). If a repo already
-# has a .gitlab-ci.yml, paste the `stages:` entry and the `claude:` job into it.
+# has a .gitlab-ci.yml, paste the `workflow:`, `stages:` and `claude:` blocks in.
 #
 # ONE-TIME SETUP (per project, in GitLab):
 #   Settings → CI/CD → Variables → Add variable
@@ -11,14 +11,22 @@
 #
 # HOW TO RUN IT:
 #   • Manually: CI/CD → Pipelines → Run pipeline → pick a branch → run.
-#     It reviews the branch with the default prompt below.
 #   • On a merge request: opening/updating an MR runs it against that MR.
-#   • With a custom instruction: Run pipeline and add a variable for that run,
+#   • With a custom instruction: on Run pipeline, add a variable for that run,
 #     Key AI_FLOW_INPUT, Value e.g. "Review api/_write.js for SQL-injection and
 #     tenant-scoping bugs and list findings; do not change files."
 #
-# COST CONTROL: timeout and --max-turns below cap a run. Each run uses API
+# A plain `git push` does NOT start a pipeline (see `workflow:` below), so
+# normal commits won't trigger Claude or send failure emails.
+#
+# COST CONTROL: timeout and --max-turns cap a run. Each run uses Claude API
 # tokens (billed to your Claude API account) and GitLab runner minutes.
+
+# Only create a pipeline for a manual run or a merge request — never on push.
+workflow:
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "web"'
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
 
 stages:
   - ai
@@ -28,9 +36,7 @@ claude:
   image: node:24-alpine3.21
   timeout: 20m
   rules:
-    # Manual "Run pipeline" from the web UI.
     - if: '$CI_PIPELINE_SOURCE == "web"'
-    # Any merge request event (open/update).
     - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
   variables:
     GIT_STRATEGY: fetch
@@ -38,7 +44,6 @@ claude:
     - apk update
     - apk add --no-cache git curl bash
     - curl -fsSL https://claude.ai/install.sh | bash
-    # The installer drops `claude` in ~/.local/bin, not on PATH in this image.
     - export PATH="$HOME/.local/bin:$PATH"
   script:
     # ANTHROPIC_API_KEY is injected automatically from the masked CI variable.
