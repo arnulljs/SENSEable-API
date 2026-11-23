@@ -11,7 +11,8 @@
 //   bus_recovery        { bus_id:0|1 }
 //   actuate             { port:1..8, mode:"bin"|"pwm", dur:>=0,
 //                         state:0|1        (mode=bin),
-//                         duty:0..255      (mode=pwm) }
+//                         duty:0..255      (mode=pwm),
+//                         freq:10..1000    (mode=pwm, optional, Hz) }
 //   sensor_port_up|down { chip:0..3, ch:0..3 }
 //   set_interval        { ms:5000..3600000 }
 //
@@ -71,7 +72,7 @@ export function buildBusRecovery({ tid, nid, busId = 0, cid, ts }) {
 }
 
 // Branch B — multi-channel actuator driver.
-export function buildActuate({ tid, nid, port, mode, state, duty, dur = 0, cid, ts }) {
+export function buildActuate({ tid, nid, port, mode, state, duty, dur = 0, freq, cid, ts }) {
   const p = parsePortNumber(port);
   if (!Number.isInteger(p) || p < 1 || p > 8) {
     throw new Error('port must map to OUT1..OUT8 (integer 1..8)');
@@ -97,6 +98,17 @@ export function buildActuate({ tid, nid, port, mode, state, duty, dur = 0, cid, 
     const dy = reqInt(duty, 'duty');
     if (dy < 0 || dy > 255) throw new Error('duty must be 0..255 (8-bit) for mode "pwm"');
     cmd.duty = dy;
+
+    // Optional per-output PWM frequency (firmware 2026-11-23), whole number
+    // 10–1000 Hz. Omitted → the node keeps its current frequency (1000 Hz after
+    // a reboot), so existing commands are unchanged. reqInt coerces a numeric
+    // string to a number, so the wire always carries a JSON number as the
+    // firmware requires. Never attached in mode "bin" (the node ignores it).
+    if (freq != null) {
+      const f = reqInt(freq, 'freq');
+      if (f < 10 || f > 1000) throw new Error('freq must be a whole number 10..1000 Hz for mode "pwm"');
+      cmd.freq = f;
+    }
 
     // Forward an explicit state:0 in PWM mode as well.
     //

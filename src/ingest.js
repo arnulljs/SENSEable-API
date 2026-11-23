@@ -487,6 +487,13 @@ export async function ingestAck(pkt) {
   if (action === 'actuate' && cmd?.port != null && !stale) {
     const patch = { status };
     if (ACK_GROUNDED.has(status)) patch.state = 0; // timed run ended / stopped
+    // PWM acks echo "freq" (firmware 2026-11-23); keep the real value. A whole
+    // number 10–1000; anything else is ignored.
+    const f = Number(pkt.freq);
+    if (Number.isInteger(f) && f >= 10 && f <= 1000) patch.freq = f;
+    // Carry the ack's details so a failure reason shows on the output card;
+    // clear it on a successful/terminal-ok ack so a stale failure doesn't linger.
+    patch.msg = ACK_FAIL.has(status) ? (text || `Command ${status}.`) : null;
     actuator = setActuatorAck(node, cmd.port, patch);
   }
 

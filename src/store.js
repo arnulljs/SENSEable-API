@@ -234,8 +234,9 @@ export async function hydrate({ lite = false } = {}) {
     dev.actuators.push({
       id: a.actuator_code, name: a.name, port: a.port,
       channel: a.channel, gpio: a.gpio, mode: a.mode,
-      state: a.state, duty: a.duty, dur: a.dur,
-      lastAck: a.last_ack, updatedAt: new Date(a.updated_at).getTime(),
+      state: a.state, duty: a.duty, dur: a.dur, freq: a.freq,
+      lastAck: a.last_ack, lastAckMsg: a.last_ack_msg,
+      updatedAt: new Date(a.updated_at).getTime(),
     });
   }
 
@@ -767,6 +768,11 @@ export function setActuatorAck(node, idOrPort, patch = {}) {
   if (!act) return null;
   if (patch.status != null) act.lastAck = patch.status;
   if (patch.state != null) act.state = patch.state ? 1 : 0;
+  // PWM acks echo the frequency the output is now running at (firmware
+  // 2026-11-23); keep it so the card reflects the real value.
+  if (patch.freq != null) act.freq = patch.freq;
+  // The ack's details text (a failure reason, or null to clear on success).
+  if ('msg' in patch) act.lastAckMsg = patch.msg ?? null;
   act.updatedAt = Date.now();
 
   persistActuator(node, act).catch((e) =>
@@ -784,8 +790,10 @@ export function applyActuatorCommand(node, idOrPort, out = {}) {
   if (act.mode === 'pwm' && out.duty != null) {
     act.duty = Math.min(255, Math.max(0, Math.round(Number(out.duty) || 0)));
   }
+  if (act.mode === 'pwm' && out.freq != null) act.freq = out.freq;
   if (out.dur != null) act.dur = Math.max(0, Math.round(Number(out.dur) || 0));
   act.lastAck = 'pending';
+  act.lastAckMsg = null;            // a fresh command clears the old ack text
   act.updatedAt = Date.now();
 
   persistActuator(node, act).catch((e) =>
@@ -810,8 +818,11 @@ export function applyOutputStates(node, outputs) {
     const mode = o.mode === 'pwm' ? 'pwm' : 'bin';
     const duty = mode === 'pwm' ? Math.min(255, Math.max(0, Math.round(Number(o.duty) || 0))) : act.duty;
     const state = mode === 'pwm' ? (duty > 0 ? 1 : 0) : (Number(o.state) ? 1 : 0);
-    if (act.mode === mode && act.state === state && act.duty === duty) continue;
-    Object.assign(act, { mode, state, duty, updatedAt: Date.now() });
+    // Current PWM frequency the node reports (firmware 2026-11-23), 10–1000 Hz.
+    const f = Number(o.freq);
+    const freq = Number.isInteger(f) && f >= 10 && f <= 1000 ? f : act.freq;
+    if (act.mode === mode && act.state === state && act.duty === duty && act.freq === freq) continue;
+    Object.assign(act, { mode, state, duty, freq, updatedAt: Date.now() });
     persistActuator(node, act).catch((e) =>
       console.error('[store] persist actuator failed:', e.message));
     changed++;
@@ -822,9 +833,11 @@ export function applyOutputStates(node, outputs) {
 async function persistActuator(node, act) {
   await withTenant(node._tenantUuid, (c) =>
     c.query(
-      `UPDATE actuators SET mode=$3, state=$4, duty=$5, dur=$6, last_ack=$7
+      `UPDATE actuators SET mode=$3, state=$4, duty=$5, dur=$6, last_ack=$7,
+              freq=$8, last_ack_msg=$9
        WHERE device_id=$1 AND actuator_code=$2`,
-      [node._uuid, act.id, act.mode, act.state, act.duty, act.dur, act.lastAck]
+      [node._uuid, act.id, act.mode, act.state, act.duty, act.dur, act.lastAck,
+       act.freq ?? null, act.lastAckMsg ?? null]
     ));
 }
 
