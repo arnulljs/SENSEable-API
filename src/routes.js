@@ -18,9 +18,7 @@ import crypto from 'node:crypto';
 import { adminPool, withTenant } from '../db/pool.js';
 import { readActuations } from './actuations.js';
 import {
-  store, projectDevices,
-  markNotificationRead, markAllNotificationsRead,
-  createFormula, deleteFormula, assignPortFormula, saveMapSensors,
+  store, projectDevices, refreshConfig,
   findNode, recordCommand, applyActuatorCommand,
   renameDevice, renameModule, renameActuator,
   removeDevice, removeModule, removePort, setPortEnabled,
@@ -28,6 +26,7 @@ import {
 } from './store.js';
 import { ingestTelemetry, ingestDiscovery, ingestAck, refreshAll } from './ingest.js';
 import { fitLinear } from './calibration.js';
+import * as cfg from './config.js';
 import { buildCommand, cmdTopic, CHIP_ADDRS } from './commands.js';
 import { publishCommand, getMqttStats } from './mqtt.js';
 import { markPublished, getDispatchStats } from './dispatch.js';
@@ -76,68 +75,87 @@ router.use('/commands', (req, res, next) => {
   return commandLimiter(req, res, next);
 });
 
-// --- Read models the frontend renders --------------------------------------
+// --- Read models the frontend renders ---------------------------------------
+// Same contract as the cloud tier (SENSEable/api/_db.js withTenantScope): no
+// organization → 400, unknown → 404, then the work runs inside withTenant(), so
+// row-level security confines it to that organization. Configuration handlers
+// are the cloud's own functions (src/config.js, mirrored byte for byte).
+function scopedTenant(req, res) {
+  const slug = tenantOf(req);
+  if (!slug) {
+    logSecurityEvent('missing_tenant', req, `${req.method} ${req.path}`);
+    res.status(400).json({ error: 'tenant is required — pass x-tenant-id' });
+    return null;
+  }
+  const t = store.tenants[slug];
+  if (!t) { res.status(404).json({ error: `unknown tenant '${slug}'` }); return null; }
+  return t;
+}
+
+// `after` runs once the transaction has committed: refresh this process's
+// cached port settings (ingest converts and alerts from them) and tell other
+// open dashboards something changed.
+const refreshPorts = async () => { await refreshConfig(); broadcastDevices(); };
+
+function scoped(fn, { after } = {}) {
+  return wrap(async (req, res) => {
+    const t = scopedTenant(req, res);
+    if (!t) return;
+    try {
+      const data = await withTenant(t.id, (c) => fn(c, {
+        ...req.query, ...req.params, tenantSlug: t.slug, body: req.body ?? {}, req,
+      }));
+      if (after) await after();
+      res.status(req.method === 'POST' ? 201 : 200).json(data);
+    } catch (e) {
+      if (e.status) return res.status(e.status).json({ error: e.message });
+      throw e;
+    }
+  });
+}
+
 router.get('/devices', (req, res) => {
-  noteDashboardActivity(tenantOf(req));   // claim.js: which org is logged in
+  const t = scopedTenant(req, res);
+  if (!t) return;
+  noteDashboardActivity(t.slug);   // claim.js: which org is logged in
   refreshAll();
-  res.json(projectDevices(tenantOf(req)));
+  res.json(projectDevices(t.slug));
 });
 
-router.get('/sensor-profiles', (_req, res) => res.json(store.sensorProfiles));
+router.get('/notifications', scoped(cfg.readNotifications));
+router.post('/notifications/read-all', scoped(cfg.markAllNotificationsRead));
+router.post('/notifications/:id/read', scoped(cfg.markNotificationRead));
 
-router.get('/notifications', (_req, res) => res.json(store.notifications));
-
-router.post('/notifications/read-all', wrap(async (_req, res) => {
-  await markAllNotificationsRead();
-  res.json({ ok: true, unread: 0 });
-}));
-
-router.post('/notifications/:id/read', wrap(async (req, res) => {
-  const ok = await markNotificationRead(req.params.id);
-  if (!ok) return res.status(404).json({ error: 'not found' });
-  res.json({ ok: true });
-}));
-
-router.get('/formulas', (_req, res) => res.json(store.savedFormulas));
-
-router.post('/formulas', wrap(async (req, res) => {
-  const { label, formula, tenant } = req.body ?? {};
-  if (!label || !formula) {
-    return res.status(400).json({ error: 'label and formula required' });
-  }
-  // FAIL CLOSED. This previously fell back to Object.keys(store.tenants)[0],
-  // so a request naming no tenant wrote a calibration formula into whichever
-  // tenant happened to be first in the map — a cross-tenant write with no
-  // attacker required. A formula is not a harmless row: it is the expression
-  // the ingest pipeline evaluates against raw ADC counts, so a stray one
-  // corrupts another tenant's engineering values.
-  const slug = tenant || tenantOf(req);
-  if (!slug) {
-    logSecurityEvent('missing_tenant', req, 'POST /formulas');
-    return res.status(400).json({ error: 'tenant is required — pass x-tenant-id or ?tenant=' });
-  }
-  const entry = await createFormula(slug, label, formula);
-  res.status(201).json(entry);
-}));
-
-router.delete('/formulas/:id', wrap(async (req, res) => {
-  const removed = await deleteFormula(req.params.id);
-  res.json({ ok: true, removed });
-}));
-
+router.get('/formulas', scoped(cfg.readFormulas));
 router.post('/formulas/fit', (req, res) => {
   const fit = fitLinear(req.body?.points ?? []);
   if (!fit) return res.status(400).json({ error: 'need >= 2 valid {raw,value} points' });
   res.json(fit);
 });
+// Saving under an existing label replaces its expression, so ports using it
+// must pick up the new one.
+router.post('/formulas', scoped(cfg.createFormula, { after: refreshPorts }));
+// Deleting a formula clears it from every channel (ON DELETE SET NULL), so the
+// cached port calibrations must be re-read.
+router.delete('/formulas/:id', scoped(cfg.deleteFormula, { after: refreshPorts }));
 
+router.get('/sensor-profiles', scoped(cfg.readSensorProfiles));
+router.post('/sensor-profiles', scoped(cfg.createSensorProfile));
+router.delete('/sensor-profiles/:id', scoped(cfg.deleteSensorProfile));
 
-router.get('/map-sensors', (_req, res) => res.json(store.mapSensors));
+router.get('/map-sensors', scoped(cfg.readMapSensors));
+router.put('/map-sensors', scoped(cfg.saveMapSensors));
+router.get('/map-profiles', scoped(cfg.readMapProfiles));
+router.put('/map-profiles', scoped(cfg.saveMapProfile));
+router.delete('/map-profiles/:id', scoped(cfg.deleteMapProfile));
 
-router.put('/map-sensors', wrap(async (req, res) => {
-  if (!Array.isArray(req.body)) return res.status(400).json({ error: 'expected an array' });
-  res.json(await saveMapSensors(req.body));
-}));
+// One port's calibration formula ({ formulaLabel | null }) and its Edit Sensor
+// metadata (label, unit, range, safe band). Addressed through the device: a
+// board address alone is shared by every node with an ADS1115 at 0x48.
+router.put('/devices/:deviceId/modules/:moduleId/ports/:portId/formula',
+  scoped(cfg.assignPortFormula, { after: refreshPorts }));
+router.patch('/devices/:deviceId/modules/:moduleId/ports/:portId',
+  scoped(cfg.updatePortConfig, { after: refreshPorts }));
 
 // --- Renames (device / module / actuator) -----------------------------------
 // PATCH { name }. Persists to Postgres (RLS-enforced) and updates the cache, so
@@ -153,10 +171,14 @@ function projectOne(dev) {
   return projectDevices(dev.tenantId).find((d) => d.id === dev.id) ?? null;
 }
 
-function resolveDevice(req, res) {
-  const dev = findNode(req.params.deviceId);
-  if (!dev) {
-    res.status(404).json({ error: `unknown device '${req.params.deviceId}'` });
+// A device is addressed as `${slug}:${nodeId}` and must belong to the declared
+// organization, as on the cloud tier, where RLS hides every other org's rows.
+function resolveDevice(req, res, deviceId = req.params.deviceId) {
+  const t = scopedTenant(req, res);
+  if (!t) return null;
+  const dev = findNode(deviceId);
+  if (!dev || dev.tenantId !== t.slug) {
+    res.status(404).json({ error: `unknown device '${deviceId}'` });
     return null;
   }
   return dev;
@@ -196,24 +218,6 @@ router.patch('/devices/:deviceId/actuators/:actuatorId', wrap(async (req, res) =
   }
   res.json({ ok: true, device: projectOne(dev) });
 }));
-
-// --- Channel calibration formula ----------------------------------------------
-// PUT { formulaLabel: string | null }
-// One port, addressed through its device. Replaces the old
-// /channel-assignments/:board/:channel, which named only a board address —
-// shared by every node with an ADS1115 at 0x48 — and wrote to an arbitrary one.
-router.put('/devices/:deviceId/modules/:moduleId/ports/:portId/formula',
-  wrap(async (req, res) => {
-    const dev = resolveDevice(req, res);
-    if (!dev) return;
-    try {
-      const r = await assignPortFormula(dev, req.params.moduleId, req.params.portId,
-                                        req.body?.formulaLabel ?? null);
-      res.json({ ok: true, ...r, device: projectOne(dev) });
-    } catch (e) {
-      res.status(e.status ?? 400).json({ error: e.message });
-    }
-  }));
 
 // --- Channel enable / disable ------------------------------------------------
 // PATCH { enabled: bool, reason?: string }
@@ -329,8 +333,8 @@ router.post('/commands', wrap(async (req, res) => {
     return res.status(400).json({ error: 'deviceId and action are required' });
   }
 
-  const dev = findNode(deviceId);
-  if (!dev) return res.status(404).json({ error: `unknown device '${deviceId}'` });
+  const dev = resolveDevice(req, res, deviceId);
+  if (!dev) return;
 
   // Resolve the BROKER tenant string (tenant-123). The browser never supplies
   // this — it only knows the slug. NODE-TENANT-OVERRIDE: commandTidFor()
@@ -339,7 +343,7 @@ router.post('/commands', wrap(async (req, res) => {
   const tid = commandTidFor(dev);
   if (!tid) {
     return res.status(409).json({
-      error: `tenant '${dev.tenantId}' has no mqtt_tid mapping — set tenants.mqtt_tid (see db/seed_hw.sql)`,
+      error: `tenant '${dev.tenantId}' has no mqtt_tid mapping — set tenants.mqtt_tid`,
     });
   }
 
@@ -372,8 +376,9 @@ router.post('/commands', wrap(async (req, res) => {
   if (action === 'actuate') {
     applyActuatorCommand(dev, envelope.port, {
       mode: envelope.mode,
-      state: envelope.mode === 'bin' ? envelope.state : (envelope.duty > 0 ? 1 : 0),
+      state: envelope.mode === 'bin' ? envelope.state : (envelope.duty > 0 && envelope.state !== 0 ? 1 : 0),
       duty: envelope.duty,
+      freq: envelope.freq,      // same as the cloud's optimistic UPDATE (api/_write.js)
       dur: envelope.dur,
     });
     // Cross-operator actuation lockout: push the 'pending' state to every other
@@ -441,8 +446,10 @@ async function readReadings(client, { tenantSlug = null, device, module, port, s
 }
 
 router.get('/readings', wrap(async (req, res) => {
+  const t = scopedTenant(req, res);
+  if (!t) return;
   try {
-    res.json(await readReadings(adminPool, { tenantSlug: tenantOf(req), ...req.query }));
+    res.json(await readReadings(adminPool, { ...req.query, tenantSlug: t.slug }));
   } catch (e) {
     if (e.status) return res.status(e.status).json({ error: e.message });
     throw e;
@@ -464,10 +471,10 @@ router.get('/actuations', wrap(async (req, res) => {
 }));
 
 router.get('/commands', (req, res) => {
-  const t = tenantOf(req);
+  const t = scopedTenant(req, res)?.slug;
+  if (!t) return;
   const dev = req.query.device;
-  let list = store.commands;
-  if (t) list = list.filter((c) => c.tenantId === t);
+  let list = store.commands.filter((c) => c.tenantId === t);
   if (dev) list = list.filter((c) => c.deviceId === dev);
   res.json(list);
 });

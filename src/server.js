@@ -35,7 +35,18 @@ app.use(securityHeaders);
 // Allowlisted origins instead of the wide-open cors(). See security.js: a
 // bare cors() lets ANY website read this API using the visitor's network
 // position, which on a LAN-deployed device is a real exposure.
-app.use(cors(corsOptions()));
+//
+// A request from the page this server itself serves (the on-site dashboard) is
+// same-origin, not cross-origin, so it passes untouched. Vite tags the bundle
+// <script type=module crossorigin>, which makes the browser send an Origin
+// header even then, and the allowlist used to reject the dashboard's own
+// script and stylesheet with a 500 unless its address was listed by hand.
+const corsAllowlist = cors(corsOptions());
+app.use((req, res, next) => {
+  const origin = req.get('origin');
+  if (origin && origin === `${req.protocol}://${req.get('host')}`) return next();
+  return corsAllowlist(req, res, next);
+});
 
 // Body cap. Already present, kept explicit: telemetry envelopes are small, and
 // an unbounded parser is a trivial memory exhaustion vector.
@@ -67,7 +78,23 @@ app.use('/api', router);
 // server behaves exactly as before and just answers the JSON banner.
 const STATIC_DIR = process.env.STATIC_DIR ?? path.join(process.cwd(), 'public');
 
+// The API's CSP (security.js) is default-src 'none', which is right for JSON
+// and fatal for an HTML page: it blocks the app's own script and stylesheet, so
+// the on-site dashboard rendered blank. Pages get the same policy Vercel serves
+// the dashboard with (SENSEable/vercel.json), connect-src widened to this
+// origin's API and socket plus Supabase sign-in.
+const APP_CSP = [
+  "default-src 'self'", "script-src 'self'", "style-src 'self' 'unsafe-inline'",
+  "img-src 'self' data: blob:", "font-src 'self' data:",
+  "connect-src 'self' ws: wss: https://*.supabase.co wss://*.supabase.co",
+  "frame-ancestors 'none'", "base-uri 'none'", "form-action 'none'", "object-src 'none'",
+].join('; ');
+
 if (existsSync(path.join(STATIC_DIR, 'index.html'))) {
+  app.use((req, res, next) => {
+    if (!req.path.startsWith('/api')) res.setHeader('Content-Security-Policy', APP_CSP);
+    next();
+  });
   app.use(express.static(STATIC_DIR, { index: false, maxAge: '1h' }));
   // SPA history fallback, but never for /api — a mistyped endpoint must stay a
   // 404 rather than silently returning the app shell with a 200.

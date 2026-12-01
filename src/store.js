@@ -54,17 +54,15 @@ export function fmtTs(d) {
 
 export const deviceKey = (slug, nodeId) => `${slug}:${nodeId}`;
 
-// The cache. Same shape the old in-memory store exposed, so routes.js reads
-// (store.notifications, store.savedFormulas, ...) keep working unchanged.
+// The cache: what ingest and the device projection need. Organization
+// configuration (formulas, profiles, notifications, map) is NOT cached: routes
+// read it from the database per request through src/config.js, the cloud's own
+// functions, so both tiers always show the same thing.
 export const store = {
   tenants: {},            // slug -> { id(uuid), slug, name, mqttTid }
   tenantByMqttTid: {},    // 'tenant-123' -> tenant record   (ingest tenant resolution)
   tenantByNodeId: {},     // NODE-TENANT-OVERRIDE: node_id -> tenant record (migration 011)
   devices: [],            // hydrated device tree (frontend shape + internal uuids)
-  notifications: [],
-  savedFormulas: [],
-  sensorProfiles: [],
-  mapSensors: [],
   commands: [],           // recent downward commands, keyed by cid (cmd↔ack)
   ready: false,
 };
@@ -250,38 +248,6 @@ export async function hydrate({ lite = false } = {}) {
 
   await loadHistory();
 
-  const { rows: notes } = await adminPool.query(`
-    SELECT n.notification_id, n.type, n.title, n.message, n.is_read,
-           n.created_at, t.slug
-    FROM notifications n JOIN tenants t ON t.tenant_id = n.tenant_id
-    ORDER BY n.created_at DESC`);
-  store.notifications = notes.map((n) => ({
-    id: n.notification_id, tenantId: n.slug, type: n.type,
-    title: n.title, message: n.message,
-    time: fmtTs(new Date(n.created_at)), read: n.is_read,
-  }));
-
-  const { rows: fs } = await adminPool.query(
-    `SELECT f.formula_id, f.label, f.expression, t.slug
-     FROM calibration_formulas f JOIN tenants t ON t.tenant_id=f.tenant_id
-     ORDER BY f.created_at`
-  );
-  store.savedFormulas = fs.map((f) => ({
-    id: f.formula_id, tenantId: f.slug, label: f.label, formula: f.expression,
-  }));
-
-  const { rows: sp } = await adminPool.query(
-    `SELECT p.profile_id, p.name, p.label, p.unit, p.range_min, p.range_max,
-            p.safe_min, p.safe_max, t.slug
-     FROM sensor_profiles p JOIN tenants t ON t.tenant_id=p.tenant_id`
-  );
-  store.sensorProfiles = sp.map((p) => ({
-    id: p.profile_id, tenantId: p.slug, name: p.name, label: p.label, unit: p.unit,
-    rangeMin: p.range_min, rangeMax: p.range_max,
-    safeMin: p.safe_min, safeMax: p.safe_max,
-  }));
-
-  await loadMapSensors();
   await loadCommands();
 
   store.ready = true;
@@ -314,23 +280,6 @@ async function loadHistory() {
   for (const d of store.devices)
     for (const m of d.modules)
       for (const p of m.ports) p.history = byPort.get(p._uuid) ?? [];
-}
-
-async function loadMapSensors() {
-  const { rows } = await adminPool.query(`
-    SELECT ms.map_sensor_id, ms.x, ms.y, t.slug,
-           d.node_id, m.i2c_address, p.port_code
-    FROM map_sensors ms
-    JOIN tenants t ON t.tenant_id = ms.tenant_id
-    JOIN ports   p ON p.port_id   = ms.port_id
-    JOIN modules m ON m.module_id = p.module_id
-    JOIN devices d ON d.device_id = m.device_id`);
-  store.mapSensors = rows.map((r) => ({
-    id: r.map_sensor_id, x: r.x, y: r.y, tenantId: r.slug,
-    deviceId: deviceKey(r.slug, r.node_id),
-    moduleId: r.i2c_address,
-    portId: r.port_code,
-  }));
 }
 
 // Recent downward commands + their latest ack status (cmd↔ack correlation).
@@ -856,128 +805,7 @@ export async function addNotification(node, { type, title, message }) {
        VALUES ($1,$2,$3,$4,$5) RETURNING notification_id, created_at`,
       [node._tenantUuid, type, title, message, IS_CLOUD_TIER]
     ));
-  store.notifications.unshift({
-    id: rows[0].notification_id, tenantId: node.tenantId, type, title, message,
-    time: fmtTs(new Date(rows[0].created_at)), read: false,
-  });
   return rows[0].notification_id;
-}
-
-// ── Persisted mutations used by routes.js ───────────────────────────────────
-export async function markNotificationRead(id) {
-  const n = store.notifications.find((x) => String(x.id) === String(id));
-  if (!n) return false;
-  const t = store.tenants[n.tenantId];
-  await withTenant(t.id, (c) =>
-    c.query(`UPDATE notifications SET is_read=true WHERE notification_id=$1`, [id]));
-  n.read = true;
-  return true;
-}
-
-export async function markAllNotificationsRead() {
-  for (const t of Object.values(store.tenants)) {
-    await withTenant(t.id, (c) => c.query(`UPDATE notifications SET is_read=true`));
-  }
-  store.notifications.forEach((n) => (n.read = true));
-}
-
-export async function createFormula(tenantSlug, label, expression) {
-  const t = store.tenants[tenantSlug];
-  if (!t) throw new Error(`unknown tenant '${tenantSlug}'`);
-  const { rows } = await withTenant(t.id, (c) =>
-    c.query(
-      `INSERT INTO calibration_formulas(tenant_id, label, expression)
-       VALUES ($1,$2,$3) RETURNING formula_id`,
-      [t.id, label, expression]
-    ));
-  const entry = { id: rows[0].formula_id, tenantId: tenantSlug, label, formula: expression };
-  store.savedFormulas.push(entry);
-  return entry;
-}
-
-// Deleting a formula clears it from every channel it was assigned to — the DB
-// does this itself via `ports.formula_id ON DELETE SET NULL`, which is the
-// schema-level equivalent of the frontend's existing rule.
-export async function deleteFormula(id) {
-  const f = store.savedFormulas.find((x) => String(x.id) === String(id));
-  if (!f) return 0;
-  const t = store.tenants[f.tenantId];
-  await withTenant(t.id, (c) =>
-    c.query(`DELETE FROM calibration_formulas WHERE formula_id=$1`, [id]));
-
-  store.savedFormulas = store.savedFormulas.filter((x) => String(x.id) !== String(id));
-  // Only this tenant's ports: another organization may have a formula with the
-  // same label, and its channels keep theirs.
-  for (const d of store.devices.filter((x) => x.tenantId === f.tenantId))
-    for (const m of d.modules)
-      for (const p of m.ports)
-        if (p.formulaLabel === f.label) {
-          p.formulaLabel = null;
-          p.calibration = { type: 'linear', slope: 1, offset: 0 };
-        }
-  return 1;
-}
-
-// Assign (or clear, with a null label) the calibration formula of ONE port.
-// The port is addressed through its device: a board address alone is not
-// unique — every ADS1115 defaults to 0x48 — and the old address-only lookup
-// wrote to whichever node, in whichever tenant, it found last.
-export async function assignPortFormula(dev, moduleId, portCode, formulaLabel) {
-  const notFound = (msg) => Object.assign(new Error(msg), { status: 404 });
-  const mod = dev.modules.find((m) => m.id === moduleId || m._uuid === moduleId);
-  const target = mod?.ports.find((p) => p.id === portCode || p._uuid === portCode);
-  if (!target) throw notFound(`unknown channel ${moduleId}/${portCode} on ${dev.id}`);
-
-  const f = formulaLabel
-    ? store.savedFormulas.find(
-        (x) => x.label === formulaLabel && x.tenantId === dev.tenantId)
-    : null;
-  if (formulaLabel && !f) throw notFound(`unknown formula '${formulaLabel}'`);
-
-  await withTenant(dev._tenantUuid, (c) =>
-    c.query(
-      `UPDATE ports SET formula_id=$2, cal_type=$3 WHERE port_id=$1`,
-      [target._uuid, f?.id ?? null, f ? 'expr' : 'linear']
-    ));
-
-  target.formulaLabel = f?.label ?? null;
-  target.calibration = f
-    ? { type: 'expr', expr: f.formula }
-    : { type: 'linear', slope: 1, offset: 0 };
-  return { formulaLabel: target.formulaLabel };
-}
-
-export async function saveMapSensors(sensors) {
-  const byTenant = new Map();
-  for (const s of sensors) {
-    const slug = String(s.deviceId).split(':')[0];
-    if (!byTenant.has(slug)) byTenant.set(slug, []);
-    byTenant.get(slug).push(s);
-  }
-  for (const [slug, list] of byTenant) {
-    const t = store.tenants[slug];
-    if (!t) continue;
-    await withTenant(t.id, async (c) => {
-      await c.query(`DELETE FROM map_sensors WHERE tenant_id=$1`, [t.id]);
-      for (const s of list) {
-        const port = resolvePort(s.deviceId, s.moduleId, s.portId);
-        if (!port) continue;
-        await c.query(
-          `INSERT INTO map_sensors(tenant_id, port_id, x, y) VALUES ($1,$2,$3,$4)
-           ON CONFLICT (tenant_id, port_id) DO UPDATE SET x=$3, y=$4`,
-          [t.id, port._uuid, s.x, s.y]
-        );
-      }
-    });
-  }
-  await loadMapSensors();
-  return store.mapSensors;
-}
-
-function resolvePort(deviceId, moduleId, portId) {
-  const d = store.devices.find((x) => x.id === deviceId);
-  const m = d?.modules.find((x) => x.id === moduleId);
-  return m?.ports.find((x) => x.id === portId) ?? null;
 }
 
 // ── Routing refresh ─────────────────────────────────────────────────────────

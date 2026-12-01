@@ -15,15 +15,21 @@
 //   4 settings    behaviour flags in .env / .env.cloud (values only for flags)
 //   5 builds      dashboard build vs its source, on-site copy vs the build,
 //                 Lambda zip vs its source (and its SHA-256 for the AWS console)
-//   6 live        edge service, health endpoints, sync worker, routes on both tiers
+//   6 live        edge service, health endpoints, sync worker, routes on both tiers,
+//                 and the dashboard Vercel and the laptop actually SERVE vs the build
+//   7 mirrors     code that must be identical on both tiers (config SQL, command
+//                 builder behaviour) and no mock/demo data in the dashboard
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import dotenv from 'dotenv';
 import pg from 'pg';
 
-const API_DIR = process.cwd();
+// The senseable-api repo root, derived from this script's own location
+// (scripts/drift-check.mjs → repo root) so the check works from any cwd.
+const API_DIR = path.resolve(fileURLToPath(import.meta.url), '..', '..');
 const WEB_DIR = path.resolve(process.env.WEB_REPO ?? path.join(API_DIR, '..', 'SENSEable'));
 const FETCH = !process.argv.includes('--no-fetch');
 const VERCEL = process.env.VERCEL_URL_CHECK ?? 'https://senseable-iot.vercel.app';
@@ -240,7 +246,7 @@ res(sh('pgrep', ['-f', 'scripts/sync.js']) ? 'PASS' : 'WARN', `sync worker ${sh(
 // Every read route must exist on BOTH tiers. Unauthenticated, Vercel answers
 // 401 for a route it has and 404 for one it lacks; the edge answers 400 (no
 // org) or 200. A 404 means that tier runs older code than this checkout.
-const ROUTES = ['devices', 'notifications', 'commands', 'formulas', 'map-sensors', 'sensor-profiles', 'readings', 'actuations'];
+const ROUTES = ['devices', 'notifications', 'commands', 'formulas', 'map-sensors', 'map-profiles', 'sensor-profiles', 'readings', 'actuations'];
 for (const [tier, base] of [['edge', `http://localhost:${EDGE_PORT}`], ['vercel', VERCEL]]) {
   const missing = [];
   let reached = 0;
@@ -254,6 +260,117 @@ for (const [tier, base] of [['edge', `http://localhost:${EDGE_PORT}`], ['vercel'
     tier === 'vercel' ? 'redeploy: npx vercel --prod (from SENSEable)' : 'restart the edge');
   else res('PASS', `${tier}: all ${ROUTES.length} read routes present`);
 }
+
+// Which build each site is SERVING. Vite names every asset by a hash of its
+// content, so the <script>/<link> names in index.html identify the build. On
+// 23 Nov a browser kept running index-Dd-LR0BE.js across several deploys; this
+// compares what each site hands out with SENSEable/dist.
+const assetsOf = (html) => [...String(html ?? '').matchAll(/assets\/[\w.-]+\.(?:js|css)/g)].map((m) => m[0]).sort().join(' ');
+async function page(url) {
+  try {
+    const r = await fetch(url, { signal: AbortSignal.timeout(15_000), headers: { 'Cache-Control': 'no-cache' } });
+    return r.ok ? await r.text() : null;
+  } catch { return null; }
+}
+const builtIndex = path.join(WEB_DIR, 'dist', 'index.html');
+if (fs.existsSync(builtIndex)) {
+  const want = assetsOf(fs.readFileSync(builtIndex, 'utf8'));
+  for (const [tier, url, fix] of [
+    ['Vercel', `${VERCEL}/`, 'npx vercel --prod (from SENSEable), then reload the page'],
+    ['laptop', `http://localhost:${EDGE_PORT}/`, `rm -rf public && cp -r ${WEB_DIR}/dist public && systemctl --user restart senseable-edge`],
+  ]) {
+    const html = await page(url);
+    if (html == null) { res('WARN', `${tier}: dashboard page not reachable (${url})`); continue; }
+    const got = assetsOf(html);
+    if (!got) res('WARN', `${tier}: no dashboard served at ${url}`);
+    else if (got === want) res('PASS', `${tier} serves the current build (${want.split(' ').find((a) => a.endsWith('.js'))})`);
+    else res('FAIL', `${tier} serves a DIFFERENT dashboard build than SENSEable/dist`,
+      [`serving: ${got}`, `built:   ${want}`, fix]);
+  }
+}
+
+// ── 7. mirrors and mock data ────────────────────────────────────────────────
+section('7  mirrors and mock data');
+// (a) Organization configuration: the edge runs the cloud's functions, copied
+// between MIRROR markers. Any difference, one character, is a FAIL.
+const region = (file, name) => {
+  try {
+    const txt = fs.readFileSync(file, 'utf8');
+    const m = txt.match(new RegExp(`// ═══ MIRROR BEGIN ${name} ═══[\\s\\S]*?// ═══ MIRROR END ${name} ═══\\n`));
+    return m ? m[0] : null;
+  } catch { return null; }
+};
+const edgeCfg = path.join(API_DIR, 'src', 'config.js');
+for (const [name, cloudFile] of [['config-reads', 'api/_read.js'], ['config-writes-1', 'api/_write.js'], ['config-writes-2', 'api/_write.js']]) {
+  const a = region(path.join(WEB_DIR, cloudFile), name);
+  const b = region(edgeCfg, name);
+  if (!a || !b) res('FAIL', `mirror '${name}': markers missing (${!a ? `SENSEable/${cloudFile}` : 'src/config.js'})`);
+  else if (a === b) res('PASS', `mirror '${name}': SENSEable/${cloudFile} = src/config.js`);
+  else {
+    const la = a.split('\n'), lb = b.split('\n');
+    const i = la.findIndex((l, k) => l !== lb[k]);
+    res('FAIL', `mirror '${name}' differs between the tiers: the laptop and Vercel would disagree`,
+      [`first difference, line ${i + 1} of the region:`, `  cloud: ${la[i] ?? '(end)'}`, `  edge:  ${lb[i] ?? '(end)'}`,
+       `copy the region from SENSEable/${cloudFile} into src/config.js unchanged`]);
+  }
+}
+
+// (b) Command builders: comments may differ, behaviour may not. Build the same
+// commands with both and compare everything but the per-call cid/ts/t0.
+try {
+  const edgeB = await import(pathToFileURL(path.join(API_DIR, 'src', 'commands.js')).href);
+  const cloudB = await import(pathToFileURL(path.join(WEB_DIR, 'api', '_commands.js')).href);
+  const ctx = { tid: 't-1', nid: 'NODE-ABCDEF' };
+  const cases = [
+    ['actuate', { port: 1, mode: 'bin', state: 1, dur: 0 }],
+    ['actuate', { port: 'OUT3', mode: 'pwm', duty: 77, freq: 10, dur: 5000 }],
+    ['actuate', { port: 2, mode: 'pwm', duty: '128', freq: '250' }],
+    ['actuate', { port: 2, mode: 'pwm', duty: 0, state: 0 }],
+    ['actuate', { port: 4, mode: 'bin', state: 0, freq: 10 }],
+    ['actuate', { port: 1, mode: 'pwm', duty: 10, freq: 5 }],
+    ['actuate', { port: 9, mode: 'bin', state: 1 }],
+    ['bus_recovery', { busId: 1 }],
+    ['sensor_port_up', { chip: 0, ch: 3 }],
+    ['sensor_port_down', { chip: 1, ch: 0 }],
+    ['set_interval', { ms: 60000 }],
+    ['set_interval', { ms: 10 }],
+  ];
+  const run = (b, a, p) => {
+    try {
+      const out = { ...b.buildCommand(a, ctx, p) };
+      delete out.cid; delete out.ts; delete out.t0;
+      return JSON.stringify(out);
+    } catch (e) { return `throws: ${e.message}`; }
+  };
+  const diffs = cases.filter(([a, p]) => run(edgeB, a, p) !== run(cloudB, a, p));
+  if (!diffs.length) res('PASS', `command builders agree on ${cases.length} cases (edge src/commands.js = cloud api/_commands.js)`);
+  else res('FAIL', 'command builders DIFFER: a command from Vercel and from the laptop would not match',
+    diffs.slice(0, 4).map(([a, p]) => `${a} ${JSON.stringify(p)}: edge ${run(edgeB, a, p)} | cloud ${run(cloudB, a, p)}`));
+} catch (e) { res('WARN', `command builders not compared: ${e.message}`); }
+
+// (c) No mock or demo data anywhere the dashboard can reach. It used to seed
+// pages (calibration formulas flashed in before the real ones loaded), list
+// demo log-ins on the sign-in page and preview fabricated command packets.
+const mockHits = [];
+if (fs.existsSync(path.join(WEB_DIR, 'src', 'mockData.js'))) mockHits.push('SENSEable/src/mockData.js exists');
+const imp = git(WEB_DIR, 'grep', '-n', '-E', "from ['\"].*mockData['\"]", '--', 'src', 'api');
+if (imp) mockHits.push(...imp.split('\n').map((l) => `imports mock data: ${l}`));
+if (fs.existsSync(path.join(API_DIR, 'db', 'seed_hw.sql'))) mockHits.push('db/seed_hw.sql exists (writes fake calibration and map placements)');
+const MOCK_MARKERS = ['mariz@aquatech.ph', 'designer123', 'operator123', '20.0199576', 'Try a demo account', '<resolved server-side>'];
+const assetsDir = path.join(WEB_DIR, 'dist', 'assets');
+const distJs = fs.existsSync(assetsDir) ? fs.readdirSync(assetsDir).filter((f) => f.endsWith('.js')) : [];
+for (const f of distJs) {
+  const txt = fs.readFileSync(path.join(assetsDir, f), 'utf8');
+  for (const m of MOCK_MARKERS) if (txt.includes(m)) mockHits.push(`dist/assets/${f} contains "${m}"`);
+}
+// A build made without SENSEable/.env has no Supabase address compiled in, and
+// the app stops at startup (blank page) on whichever site serves it.
+if (distJs.length && !distJs.some((f) => fs.readFileSync(path.join(assetsDir, f), 'utf8').includes('.supabase.co'))) {
+  res('FAIL', 'dashboard build has no Supabase URL compiled in: it renders a blank page',
+    'build it with SENSEable/.env present (VITE_SUPABASE_URL, VITE_SUPABASE_PUBLISHABLE_KEY): npm run build');
+}
+if (mockHits.length) res('FAIL', 'mock/demo data can reach the dashboard', mockHits.slice(0, 8));
+else res('PASS', 'no mock or demo data in the dashboard source, build or seeds');
 
 // ── Summary ─────────────────────────────────────────────────────────────────
 section('summary');

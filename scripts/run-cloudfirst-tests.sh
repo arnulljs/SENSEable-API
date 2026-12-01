@@ -43,7 +43,7 @@ su postgres -c "psql -q -f /tmp/bootstrap_cloud.sql"                   >/dev/nul
 npm run migrate     up >/dev/null 2>&1 || { echo "edge migration FAILED";  exit 1; }
 npm run migrate:cloud up >/dev/null 2>&1 || { echo "cloud migration FAILED"; exit 1; }
 for db in senseable senseable_cloud; do
-  su postgres -c "psql -q -d $db -f $PWD/db/seed.sql"  >/dev/null 2>&1
+  su postgres -c "psql -q -v ON_ERROR_STOP=1 -d $db -f $PWD/db/seed.sql -f $PWD/db/test_fixture.sql" >/dev/null 2>&1 || { echo "seed FAILED on $db"; exit 1; }
   su postgres -c "psql -q -d $db -c \"UPDATE tenants SET mqtt_tid='tenant-123' WHERE slug='aquatech'\"" >/dev/null
 done
 echo "  both tiers migrated and seeded independently"

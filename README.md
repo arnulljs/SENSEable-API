@@ -1,9 +1,14 @@
-# SENSEable — Barebones Backend
+# SENSEable — Backend (edge server + cloud bridge)
 
 Ingests raw ADC telemetry (frozen wire protocol), applies calibration in the
-backend (never on the edge), and serves the React dashboard's exact data shape
-over REST. Runs with **no database and no broker** — in-memory store seeded
-with dummy data.
+backend (never on the node), stores everything in PostgreSQL and serves the
+React dashboard's data shape over REST and WebSocket. There is no mock or demo
+data: a fresh install shows an empty dashboard until real hardware reports.
+
+Organization configuration (formulas, sensor profiles, notifications, map
+placements and saved map layouts, port settings) is read and written with the
+cloud tier's own functions, mirrored in `src/config.js` and checked by
+`node scripts/drift-check.mjs`, so the on-site dashboard and Vercel always agree.
 
 ## Run
 
@@ -13,10 +18,11 @@ npm start                # http://localhost:4000
 npm run simulate         # (separate terminal) fake ESP32 posting telemetry
 ```
 
-Then point the frontend at it: copy `frontend/api.js` into the app as
-`src/api.js`, set `VITE_API_URL=http://localhost:4000` if needed, and swap the
-static `mockData` imports for the fetch helpers (see the example at the bottom
-of `api.js`). Data shapes are identical, so component render logic is untouched.
+The dashboard (SENSEable) talks to it through `src/api.js`: `npm run dev` there
+uses `http://localhost:4000`; a production build copied into `public/` is served
+by this server as the on-site dashboard (same origin). Every request except
+ingest and health must carry `x-tenant-id` (the organization slug); without it
+the API answers 400, exactly like the cloud tier.
 
 ## Data flow
 
@@ -35,12 +41,15 @@ checks + staleness into the UI's `Normal | Warning | Fault | Offline` states.
 
 | Method | Path | Purpose |
 |--------|------|---------|
-| GET  | `/api/devices` | Full node→module→port tree (frontend shape) |
-| GET/POST | `/api/notifications`, `/notifications/read-all` | Notifications |
-| GET/POST/DELETE | `/api/formulas` | Calibration formula bank |
+| GET  | `/api/devices` | The organization's node→module→port tree (frontend shape) |
+| GET/POST | `/api/notifications`, `/notifications/read-all`, `/notifications/:id/read` | Notifications |
+| GET/POST/DELETE | `/api/formulas` | Calibration formula bank (POST replaces a formula with the same label) |
 | POST | `/api/formulas/fit` | Least-squares fit from `{raw,value}` points |
-| PUT | `/api/devices/:deviceId/modules/:moduleId/ports/:portId/formula` | Assign a port's calibration formula (`{ formulaLabel }`, `null` clears); the formula appears as `formulaLabel` on each port in `/api/devices` |
+| PUT | `/api/devices/:deviceId/modules/:moduleId/ports/:portId/formula` | Assign a port's calibration formula (`{ formulaLabel }`, `null` clears) |
+| PATCH | `/api/devices/:deviceId/modules/:moduleId/ports/:portId` | Port label, unit, range and safe band (Edit Sensor) |
+| GET/POST/DELETE | `/api/sensor-profiles` | Saved sensor profiles |
 | GET/PUT | `/api/map-sensors` | Interactive-map sensor placements |
+| GET/PUT/DELETE | `/api/map-profiles` | Saved map layouts ("Save as Profile") |
 | POST | `/api/ingest/telemetry` | Ingest a `tlm` payload (broker-free) |
 | POST | `/api/ingest/discovery` | Ingest a `dsc` payload (broker-free) |
 | GET  | `/api/health` | Liveness |

@@ -78,7 +78,7 @@ async function resolvePacketNode(pkt, { provision = true } = {}) {
   if (!tenant) {
     const msg =
       `unmapped tid '${pkt.tid}' — add a row to tenants.mqtt_tid mapping it ` +
-      `to a tenant (see db/seed_hw.sql), or pin node '${pkt.nid}' with ` +
+      `to a tenant (tenants.mqtt_tid), or pin node '${pkt.nid}' with ` +
       `POST /api/node-assignments`;
     if (STRICT_TENANT) {
       console.warn(`[ingest] REJECTED: ${msg}`);
