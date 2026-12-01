@@ -76,7 +76,10 @@ app.use('/api', router);
 //
 // Set STATIC_DIR to point somewhere else. When the directory is absent the
 // server behaves exactly as before and just answers the JSON banner.
-const STATIC_DIR = process.env.STATIC_DIR ?? path.join(process.cwd(), 'public');
+// Resolved to an absolute path: express.static accepts a relative one, but
+// res.sendFile does not, so STATIC_DIR=public in .env served the assets and
+// then answered the page itself with a 500 (blank on-site dashboard).
+const STATIC_DIR = path.resolve(process.env.STATIC_DIR ?? path.join(process.cwd(), 'public'));
 
 // The API's CSP (security.js) is default-src 'none', which is right for JSON
 // and fatal for an HTML page: it blocks the app's own script and stylesheet, so
