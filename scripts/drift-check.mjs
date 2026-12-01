@@ -261,31 +261,35 @@ for (const [tier, base] of [['edge', `http://localhost:${EDGE_PORT}`], ['vercel'
   else res('PASS', `${tier}: all ${ROUTES.length} read routes present`);
 }
 
-// Which build each site is SERVING. Vite names every asset by a hash of its
-// content, so the <script>/<link> names in index.html identify the build. On
-// 23 Nov a browser kept running index-Dd-LR0BE.js across several deploys; this
-// compares what each site hands out with SENSEable/dist.
-const assetsOf = (html) => [...String(html ?? '').matchAll(/assets\/[\w.-]+\.(?:js|css)/g)].map((m) => m[0]).sort().join(' ');
+// Which SOURCE each site is serving. Every build stamps a fingerprint of the
+// dashboard source into its page (<meta name="senseable-source">, computed by
+// sourceFingerprint() in SENSEable/vite.config.js). Comparing the bundle's file
+// names doesn't work: Vercel builds with its own env vars, so identical source
+// gets a different hash there. On 23 Nov a browser kept running an old bundle
+// across several deploys; this catches a site still serving old source.
 async function page(url) {
   try {
     const r = await fetch(url, { signal: AbortSignal.timeout(15_000), headers: { 'Cache-Control': 'no-cache' } });
-    return r.ok ? await r.text() : null;
-  } catch { return null; }
+    return { status: r.status, text: r.ok ? await r.text() : null };
+  } catch (e) { return { status: 0, error: e.cause?.code ?? e.message }; }
 }
-const builtIndex = path.join(WEB_DIR, 'dist', 'index.html');
-if (fs.existsSync(builtIndex)) {
-  const want = assetsOf(fs.readFileSync(builtIndex, 'utf8'));
+let want = null;
+try {
+  const vc = await import(pathToFileURL(path.join(WEB_DIR, 'vite.config.js')).href);
+  want = vc.sourceFingerprint?.(WEB_DIR) ?? null;
+} catch (e) { res('WARN', `source fingerprint not computed: ${e.message}`); }
+if (want) {
   for (const [tier, url, fix] of [
     ['Vercel', `${VERCEL}/`, 'npx vercel --prod (from SENSEable), then reload the page'],
-    ['laptop', `http://localhost:${EDGE_PORT}/`, `rm -rf public && cp -r ${WEB_DIR}/dist public && systemctl --user restart senseable-edge`],
+    ['laptop', `http://localhost:${EDGE_PORT}/`, `npm run build (in SENSEable), then rm -rf public && cp -r ${WEB_DIR}/dist public && systemctl --user restart senseable-edge`],
   ]) {
-    const html = await page(url);
-    if (html == null) { res('WARN', `${tier}: dashboard page not reachable (${url})`); continue; }
-    const got = assetsOf(html);
-    if (!got) res('WARN', `${tier}: no dashboard served at ${url}`);
-    else if (got === want) res('PASS', `${tier} serves the current build (${want.split(' ').find((a) => a.endsWith('.js'))})`);
-    else res('FAIL', `${tier} serves a DIFFERENT dashboard build than SENSEable/dist`,
-      [`serving: ${got}`, `built:   ${want}`, fix]);
+    const pg = await page(url);
+    if (pg.text == null) { res('WARN', `${tier}: dashboard page not reachable (${url}: ${pg.status || pg.error})`); continue; }
+    const got = pg.text.match(/<meta name="senseable-source" content="([0-9a-f]+)"/)?.[1];
+    if (!got) res('FAIL', `${tier} serves a dashboard built before source stamping (older than this checkout)`, fix);
+    else if (got === want) res('PASS', `${tier} serves the current dashboard source (${want})`);
+    else res('FAIL', `${tier} serves DIFFERENT dashboard source than this checkout`,
+      [`serving ${got}, checkout is ${want}`, fix]);
   }
 }
 
