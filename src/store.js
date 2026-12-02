@@ -725,7 +725,15 @@ export function setActuatorAck(node, idOrPort, patch = {}) {
   if ('msg' in patch) act.lastAckMsg = patch.msg ?? null;
   act.updatedAt = Date.now();
 
-  persistActuator(node, act).catch((e) =>
+  // Only what the ack reports. The rest of this process's cached row can be
+  // older than the database: the Lambda loads its cache at the start of a run,
+  // so a command sent from Vercel after that would be overwritten (duty, freq
+  // and the operator's level) if the whole row were written back.
+  const cols = ['lastAck'];
+  if (patch.state != null) cols.push('state');
+  if (patch.freq != null) cols.push('freq');
+  if ('msg' in patch) cols.push('lastAckMsg');
+  persistActuator(node, act, cols).catch((e) =>
     console.error('[store] persist actuator failed:', e.message));
   return act;
 }
@@ -748,7 +756,8 @@ export function applyActuatorCommand(node, idOrPort, out = {}) {
   act.lastAckMsg = null;            // a fresh command clears the old ack text
   act.updatedAt = Date.now();
 
-  persistActuator(node, act).catch((e) =>
+  // A command sets everything about the output, including the level.
+  persistActuator(node, act, ['mode', 'state', 'duty', 'dur', 'freq', 'levelPct', 'lastAck', 'lastAckMsg']).catch((e) =>
     console.error('[store] persist actuator failed:', e.message));
   return act;
 }
@@ -775,21 +784,27 @@ export function applyOutputStates(node, outputs) {
     const freq = Number.isInteger(f) && f >= 10 && f <= 1000 ? f : act.freq;
     if (act.mode === mode && act.state === state && act.duty === duty && act.freq === freq) continue;
     Object.assign(act, { mode, state, duty, freq, updatedAt: Date.now() });
-    persistActuator(node, act).catch((e) =>
+    // What the node reports, and nothing else: never the ack or the level.
+    persistActuator(node, act, ['mode', 'state', 'duty', 'freq']).catch((e) =>
       console.error('[store] persist actuator failed:', e.message));
     changed++;
   }
   return changed;
 }
 
-async function persistActuator(node, act) {
+// Writes ONLY the named fields of an actuator row. Callers name what they
+// actually know (an ack, a command, the node's own report), so a stale cached
+// value for anything else is never written back over a newer one.
+const ACT_COLUMNS = {
+  mode: 'mode', state: 'state', duty: 'duty', dur: 'dur', freq: 'freq',
+  levelPct: 'level_pct', lastAck: 'last_ack', lastAckMsg: 'last_ack_msg',
+};
+async function persistActuator(node, act, fields) {
+  const sets = fields.map((f, i) => `${ACT_COLUMNS[f]}=$${i + 3}`).join(', ');
   await withTenant(node._tenantUuid, (c) =>
     c.query(
-      `UPDATE actuators SET mode=$3, state=$4, duty=$5, dur=$6, last_ack=$7,
-              freq=$8, last_ack_msg=$9, level_pct=$10
-       WHERE device_id=$1 AND actuator_code=$2`,
-      [node._uuid, act.id, act.mode, act.state, act.duty, act.dur, act.lastAck,
-       act.freq ?? null, act.lastAckMsg ?? null, act.levelPct ?? null]
+      `UPDATE actuators SET ${sets} WHERE device_id=$1 AND actuator_code=$2`,
+      [node._uuid, act.id, ...fields.map((f) => act[f] ?? null)]
     ));
 }
 

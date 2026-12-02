@@ -18,7 +18,7 @@ process.env.AUTO_PROVISION = 'false';
 process.env.MQTT_URL = '';            // never publish anything
 
 const { adminPool, pool, withTenant, drainWrites } = await import('../db/pool.js');
-const { store, hydrate, recordCommand } = await import('../src/store.js');
+const { store, hydrate, recordCommand, setActuatorAck } = await import('../src/store.js');
 const { ingestAck } = await import('../src/ingest.js');
 const { buildCommand } = await import('../src/commands.js');
 const { readActuations } = await import('../src/actuations.js');
@@ -249,6 +249,23 @@ for (const [q, label] of [[{ port: 9 }, 'port 9'], [{ port: 'x' }, 'port x'], [{
 }
 const big = await hist(tA, { limit: 999999 });
 check('limit capped (5000)', big.length <= 5000);
+
+// K: an ack saved from a STALE cache (the Lambda loads its cache once per run)
+// must not erase a command that another process (Vercel) wrote after that.
+{
+  const act = A1.actuators[0];
+  await withTenant(tA, (c) => c.query(
+    `UPDATE actuators SET mode='pwm', duty=120, freq=100, level_pct=50 WHERE device_id=$1 AND actuator_code=$2`,
+    [A1._uuid, act.id]));
+  Object.assign(act, { mode: 'bin', duty: 0, freq: 1000, levelPct: null });   // the stale cache
+  setActuatorAck(A1, act.id, { status: 'started', state: 1 });
+  await drainWrites?.(); await new Promise((r) => setTimeout(r, 300));
+  const { rows: [k] } = await withTenant(tA, (c) => c.query(
+    `SELECT mode, duty, freq, level_pct::float AS lp, last_ack, state FROM actuators WHERE device_id=$1 AND actuator_code=$2`,
+    [A1._uuid, act.id]));
+  check('K stale-cache ack keeps the command (pwm, duty 120, 100 Hz, level 50)',
+    k.mode === 'pwm' && k.duty === 120 && k.freq === 100 && k.lp === 50 && k.last_ack === 'started' && k.state === 1, JSON.stringify(k));
+}
 
 // ── Volume ──────────────────────────────────────────────────────────────────
 await adminPool.query(`
