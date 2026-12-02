@@ -131,6 +131,11 @@ const SNAP = {
 async function snapshot(c) {
   const s = {};
   for (const [k, q] of Object.entries(SNAP)) s[k] = new Set((await c.query(q)).rows.map((r) => r.k ?? r.name));
+  // Global settings rows (migration 032), e.g. the PWM driver delay. Absent
+  // before that migration.
+  s.settings = (await c.query(`SELECT to_regclass('public.settings') AS t`)).rows[0].t
+    ? Object.fromEntries((await c.query("SELECT key, value::text AS v FROM settings")).rows.map((r) => [r.key, r.v]))
+    : null;
   return s;
 }
 const cloud = await withDb('Supabase', CLOUD_ENV.CLOUD_DATABASE_URL_OWNER, true, snapshot);
@@ -173,6 +178,19 @@ res(claim === 'true' ? 'FAIL' : 'PASS', `CLAIM_ON_CONNECT=${claim} (laptop)`,
 const strict = flag(EDGE_ENV, 'INGEST_STRICT_TENANT', 'true');
 res(strict === 'false' ? 'FAIL' : 'PASS', `INGEST_STRICT_TENANT=${strict} (laptop)`);
 out(`        AUTO_PROVISION=${flag(EDGE_ENV, 'AUTO_PROVISION', 'true')}  SYNC_INTERVAL_MS=${flag(CLOUD_ENV, 'SYNC_INTERVAL_MS', flag(EDGE_ENV, 'SYNC_INTERVAL_MS', '(default)'))}  SYNC_ENABLED=${flag(CLOUD_ENV, 'SYNC_ENABLED', '(default)')}  on-site sign-in=${EDGE_ENV.LOCAL_LOGIN_PASSWORD ? 'on' : 'off'}`);
+// Global settings must be identical on both databases: the PWM correction on
+// Vercel and on the laptop has to use the same driver delay.
+if (cloud?.settings && edge?.settings) {
+  const keys = [...new Set([...Object.keys(cloud.settings), ...Object.keys(edge.settings)])].sort();
+  const diff = keys.filter((k) => cloud.settings[k] !== edge.settings[k]);
+  if (diff.length) {
+    res('FAIL', 'global settings differ between Supabase and the laptop DB', [
+      ...diff.map((k) => `${k}: Supabase ${cloud.settings[k] ?? '(missing)'}, laptop ${edge.settings[k] ?? '(missing)'}`),
+      'change it on Supabase only; the sync worker copies it to the laptop within one pass']);
+  } else if (!cloud.settings.driver_delay_us) {
+    res('FAIL', 'driver_delay_us is missing from the settings table: PWM commands will be refused');
+  } else res('PASS', `settings identical (driver_delay_us = ${cloud.settings.driver_delay_us} µs)`);
+}
 try { const h = new URL(EDGE_ENV.MQTT_LOCAL_URL ?? '').hostname; out(`        local broker host: ${h || '(not set)'}`); } catch { out('        local broker host: (not set)'); }
 for (const f of fs.readdirSync(API_DIR).filter((f) => /^\.env.*\.bak/.test(f))) {
   const tracked = git(API_DIR, 'ls-files', '--error-unmatch', f);
@@ -325,13 +343,19 @@ try {
   const edgeB = await import(pathToFileURL(path.join(API_DIR, 'src', 'commands.js')).href);
   const cloudB = await import(pathToFileURL(path.join(WEB_DIR, 'api', '_commands.js')).href);
   const ctx = { tid: 't-1', nid: 'NODE-ABCDEF' };
+  const D = { driverDelayUs: 327 };
   const cases = [
     ['actuate', { port: 1, mode: 'bin', state: 1, dur: 0 }],
-    ['actuate', { port: 'OUT3', mode: 'pwm', duty: 77, freq: 10, dur: 5000 }],
-    ['actuate', { port: 2, mode: 'pwm', duty: '128', freq: '250' }],
-    ['actuate', { port: 2, mode: 'pwm', duty: 0, state: 0 }],
+    ['actuate', { port: 'OUT3', mode: 'pwm', level: 50, freq: 100, dur: 5000, ...D }],
+    ['actuate', { port: 2, mode: 'pwm', level: '25', freq: '500', ...D }],
+    ['actuate', { port: 2, mode: 'pwm', level: 0, freq: 100, state: 0, ...D }],
+    ['actuate', { port: 2, mode: 'pwm', level: 100, freq: 1000, ...D }],
+    ['actuate', { port: 2, mode: 'pwm', level: 99, freq: 100, ...D }],
+    ['actuate', { port: 2, mode: 'pwm', level: 5, freq: 200, ...D }],
+    ['actuate', { port: 2, mode: 'pwm', level: 50, ...D }],
+    ['actuate', { port: 2, mode: 'pwm', duty: 128, freq: 100, ...D }],
+    ['actuate', { port: 2, mode: 'pwm', level: 50, freq: 100 }],
     ['actuate', { port: 4, mode: 'bin', state: 0, freq: 10 }],
-    ['actuate', { port: 1, mode: 'pwm', duty: 10, freq: 5 }],
     ['actuate', { port: 9, mode: 'bin', state: 1 }],
     ['bus_recovery', { busId: 1 }],
     ['sensor_port_up', { chip: 0, ch: 3 }],

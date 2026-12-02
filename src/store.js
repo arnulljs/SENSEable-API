@@ -233,6 +233,7 @@ export async function hydrate({ lite = false } = {}) {
       id: a.actuator_code, name: a.name, port: a.port,
       channel: a.channel, gpio: a.gpio, mode: a.mode,
       state: a.state, duty: a.duty, dur: a.dur, freq: a.freq,
+      levelPct: a.level_pct == null ? null : Number(a.level_pct),
       lastAck: a.last_ack, lastAckMsg: a.last_ack_msg,
       updatedAt: new Date(a.updated_at).getTime(),
     });
@@ -605,18 +606,18 @@ function findActuator(node, idOrPort) {
 // `issuer` = { name, role, via } for the actuation history (migration 029):
 // who pressed the button, as far as this tier can tell. Commands this process
 // issues on its own (reconcile) default to via 'system'.
-export async function recordCommand(dev, envelope, issuer = {}) {
+export async function recordCommand(dev, envelope, issuer = {}, levelPct = null) {
   const { rows } = await withTenant(dev._tenantUuid, (c) =>
     c.query(
       `INSERT INTO commands(tenant_id, device_id, cid, action, mode, port, payload, status,
-                            issued_by_name, issued_by_role, issued_via)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,'pending',$8,$9,$10)
+                            issued_by_name, issued_by_role, issued_via, level_pct)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,'pending',$8,$9,$10,$11)
        RETURNING command_id, created_at`,
       [dev._tenantUuid, dev._uuid, envelope.cid, envelope.action,
        envelope.mode ?? null, envelope.port ?? null, JSON.stringify(envelope),
        issuer.name ? String(issuer.name).slice(0, 120) : null,
        issuer.role ? String(issuer.role).slice(0, 40) : null,
-       issuer.via ?? 'system']
+       issuer.via ?? 'system', levelPct]
     ));
   const rec = {
     id: rows[0].command_id, cid: envelope.cid, tenantId: dev.tenantId,
@@ -740,6 +741,8 @@ export function applyActuatorCommand(node, idOrPort, out = {}) {
     act.duty = Math.min(255, Math.max(0, Math.round(Number(out.duty) || 0)));
   }
   if (act.mode === 'pwm' && out.freq != null) act.freq = out.freq;
+  // The level the operator asked for (PWM correction), as the cloud stores it.
+  act.levelPct = act.mode === 'pwm' && out.levelPct != null ? Number(out.levelPct) : null;
   if (out.dur != null) act.dur = Math.max(0, Math.round(Number(out.dur) || 0));
   act.lastAck = 'pending';
   act.lastAckMsg = null;            // a fresh command clears the old ack text
@@ -783,10 +786,10 @@ async function persistActuator(node, act) {
   await withTenant(node._tenantUuid, (c) =>
     c.query(
       `UPDATE actuators SET mode=$3, state=$4, duty=$5, dur=$6, last_ack=$7,
-              freq=$8, last_ack_msg=$9
+              freq=$8, last_ack_msg=$9, level_pct=$10
        WHERE device_id=$1 AND actuator_code=$2`,
       [node._uuid, act.id, act.mode, act.state, act.duty, act.dur, act.lastAck,
-       act.freq ?? null, act.lastAckMsg ?? null]
+       act.freq ?? null, act.lastAckMsg ?? null, act.levelPct ?? null]
     ));
 }
 

@@ -53,6 +53,10 @@ const BATCH = Number(process.env.SYNC_BATCH_SIZE ?? 500);
 const TABLES = [
   { name: 'roles',                strategy: 'static'    },
   { name: 'tenants',              strategy: 'timestamp' },
+  // Global settings (migration 032), e.g. the PWM driver delay. Edited on the
+  // cloud only and carried DOWN; never pushed up, so a pulled value echoing
+  // back can never overwrite a newer edit made on Supabase in the meantime.
+  { name: 'settings',             strategy: 'timestamp', downOnly: true },
   // Pins must agree on both tiers now that both ingest (migration 013).
   { name: 'node_tenant_assignments', strategy: 'timestamp' },
   { name: 'users',                strategy: 'timestamp' },
@@ -569,7 +573,8 @@ async function runOnce() {
   }
 
   // ── UP: failover backlog and anything still authored on the edge ──────────
-  for (const { name, strategy, queue } of TABLES) {
+  for (const { name, strategy, queue, downOnly } of TABLES) {
+    if (downOnly) continue;
     try {
       const meta = await describe(name);
       if (!meta.pk.length) { log(`  ${name}: no PK, skipped`); continue; }

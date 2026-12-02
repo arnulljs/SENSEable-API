@@ -43,7 +43,12 @@ export async function readActuations(client, { device, port, since, until, limit
   }
 
   const { rows } = await client.query(
-    'SELECT * FROM actuation_history($1, $2, $3, $4, $5)',
+    // level_pct (what the operator asked for) and the frequency sent come from
+    // the command row itself (migration 032), next to the derived history.
+    `SELECT h.*, c.level_pct, (c.payload->>'freq')::smallint AS freq
+       FROM actuation_history($1, $2, $3, $4, $5) h
+       JOIN commands c ON c.command_id = h.command_id
+      ORDER BY h.sent_at DESC, h.cid DESC`,
     [deviceId, portNo, from ? from.toISOString() : null, to ? to.toISOString() : null, lim]);
 
   return {
@@ -60,6 +65,8 @@ export async function readActuations(client, { device, port, since, until, limit
       state: r.state,
       duty: r.duty,                       // 0..255 (pwm)
       dutyPct: r.duty_pct,
+      levelPct: r.level_pct == null ? null : Number(r.level_pct),   // NULL before the correction (2026-12-02)
+      freq: r.freq,
       requestedMs: num(r.requested_ms),   // 0 = hold until the next command
       issuedBy: r.issued_by_name,
       issuedByRole: r.issued_by_role,

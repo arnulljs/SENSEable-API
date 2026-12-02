@@ -146,6 +146,7 @@ router.delete('/sensor-profiles/:id', scoped(cfg.deleteSensorProfile));
 router.get('/map-sensors', scoped(cfg.readMapSensors));
 router.put('/map-sensors', scoped(cfg.saveMapSensors));
 router.get('/map-profiles', scoped(cfg.readMapProfiles));
+router.get('/settings', scoped(cfg.readSettings));
 router.put('/map-profiles', scoped(cfg.saveMapProfile));
 router.delete('/map-profiles/:id', scoped(cfg.deleteMapProfile));
 
@@ -321,9 +322,13 @@ router.delete('/devices/:deviceId/modules/:moduleId/ports/:portId', wrap(async (
   }
 }));
 
+// The command fields a request may set (same list as SENSEable/api/_write.js).
+const COMMAND_FIELDS = ['port', 'mode', 'state', 'duty', 'level', 'dur', 'freq', 'busId', 'chip', 'ch', 'ms'];
+
 // --- Commands (downward) ----------------------------------------------------
 // Body: { deviceId, action, ...branchParams }
-//   actuate            { port|actuatorId, mode:'bin'|'pwm', state?, duty?, dur? }
+//   actuate            { port|actuatorId, mode:'bin'|'pwm', state?, level?, freq?, dur? }
+//                      (PWM takes level = percent at the load; see commands.js)
 //   bus_recovery       { busId }
 //   sensor_port_up     { chip, ch }
 //   sensor_port_down   { chip, ch }
@@ -347,13 +352,18 @@ router.post('/commands', wrap(async (req, res) => {
     });
   }
 
-  // For actuate, let the operator target either an actuatorId or a raw port.
-  const params = { ...req.body };
-  if (action === 'actuate' && params.port == null && params.actuatorId != null) {
-    const act = (dev.actuators ?? []).find((a) => a.id === params.actuatorId);
-    if (!act) return res.status(404).json({ error: `unknown actuator '${params.actuatorId}'` });
+  // Branch fields only, the same allowlist as the cloud (api/_write.js): tid,
+  // nid and the driver delay always come from this server, never the request.
+  const params = Object.fromEntries(COMMAND_FIELDS.filter((k) => req.body[k] != null).map((k) => [k, req.body[k]]));
+  if (action === 'actuate' && params.port == null && req.body.actuatorId != null) {
+    const act = (dev.actuators ?? []).find((a) => a.id === req.body.actuatorId);
+    if (!act) return res.status(404).json({ error: `unknown actuator '${req.body.actuatorId}'` });
     params.port = act.port; // 'OUT1' → builder parses to int
   }
+  // PWM duty correction: a PWM actuate is built from the operator's level and
+  // the driver delay in the settings table (synced from the cloud).
+  const pwm = action === 'actuate' && String(params.mode ?? '').toLowerCase() === 'pwm';
+  if (pwm) params.driverDelayUs = (await cfg.readSettings(adminPool)).driverDelayUs;
 
   let envelope;
   try {
@@ -366,11 +376,12 @@ router.post('/commands', wrap(async (req, res) => {
   // it for the actuation history. The edge has no per-user sign-in (it trusts
   // x-tenant-id on the LAN), so the name is what the dashboard reports and is
   // marked via 'edge'; the cloud tier takes it from the verified session.
+  const levelPct = pwm ? Number(params.level) : null;
   const record = await recordCommand(dev, envelope, {
     name: headerText(req, 'x-user-name'),
     role: headerText(req, 'x-user-role'),
     via: 'edge',
-  });
+  }, levelPct);
 
   // Optimistically reflect an actuate on its actuator (last_ack='pending').
   if (action === 'actuate') {
@@ -379,6 +390,7 @@ router.post('/commands', wrap(async (req, res) => {
       state: envelope.mode === 'bin' ? envelope.state : (envelope.duty > 0 && envelope.state !== 0 ? 1 : 0),
       duty: envelope.duty,
       freq: envelope.freq,      // same as the cloud's optimistic UPDATE (api/_write.js)
+      levelPct,
       dur: envelope.dur,
     });
     // Cross-operator actuation lockout: push the 'pending' state to every other
@@ -399,6 +411,7 @@ router.post('/commands', wrap(async (req, res) => {
     topic,
     published,               // false ⇒ no broker connected; envelope logged only
     envelope,
+    levelPct,
     command: record,
   });
 }));

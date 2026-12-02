@@ -60,9 +60,13 @@ check('seed: devices hydrated', A1 && A2 && B1);
 const ALICE = { name: 'Alice Operator', role: 'operator', via: 'cloud' };
 const BOB = { name: 'Bob Designer', role: 'designer', via: 'edge' };
 
+// PWM commands carry an output level (percent at the load) and a frequency;
+// the builder corrects the duty for the driver delay (migration 032).
 async function issue(d, port, out, issuer = ALICE) {
-  const env = buildCommand('actuate', { tid: store.tenants[d.tenantId].mqttTid, nid: d.nodeId }, { port, ...out });
-  await recordCommand(d, env, issuer);
+  const pwm = out.mode === 'pwm';
+  const params = pwm ? { port, freq: 100, driverDelayUs: 327, ...out } : { port, ...out };
+  const env = buildCommand('actuate', { tid: store.tenants[d.tenantId].mqttTid, nid: d.nodeId }, params);
+  await recordCommand(d, env, issuer, pwm ? out.level : null);
   return env.cid;
 }
 async function ack(d, cid, status, actMs, extra = {}) {
@@ -82,10 +86,10 @@ const a = await issue(A1, 1, { mode: 'bin', state: 1, dur: 10000 });
 await ack(A1, a, 'started', T);
 await ack(A1, a, 'completed', T + 10004);
 // ── B. Held PWM run, then Stop ──────────────────────────────────────────────
-const b1 = await issue(A1, 2, { mode: 'pwm', duty: 128, dur: 0 }, BOB);
+const b1 = await issue(A1, 2, { mode: 'pwm', level: 50, dur: 0 }, BOB);
 await ack(A1, b1, 'started', T);
 await sleep(5);
-const b2 = await issue(A1, 2, { mode: 'pwm', duty: 0, state: 0, dur: 0 });
+const b2 = await issue(A1, 2, { mode: 'pwm', level: 0, state: 0, dur: 0 });
 await ack(A1, b2, 'stopped', T + 45000);
 // ── C. Timed run cut short by Stop ──────────────────────────────────────────
 const c1 = await issue(A1, 3, { mode: 'bin', state: 1, dur: 30000 });
@@ -94,10 +98,10 @@ await sleep(5);
 const c2 = await issue(A1, 3, { mode: 'bin', state: 0, dur: 0 });
 await ack(A1, c2, 'stopped', T + 3000);
 // ── D. Timed run replaced early by a new Start, which completes ─────────────
-const d1 = await issue(A1, 4, { mode: 'pwm', duty: 255, dur: 30000 });
+const d1 = await issue(A1, 4, { mode: 'pwm', level: 100, dur: 30000 });
 await ack(A1, d1, 'started', T);
 await sleep(5);
-const d2 = await issue(A1, 4, { mode: 'pwm', duty: 64, dur: 5000 });
+const d2 = await issue(A1, 4, { mode: 'pwm', level: 25, dur: 5000 });
 await ack(A1, d2, 'started', T + 2000);
 await ack(A1, d2, 'completed', T + 7001);
 // ── E. Held run replaced (new settings), then Stop ──────────────────────────
@@ -143,7 +147,7 @@ await adminPool.query(`UPDATE commands SET created_at = now() - interval '10 min
 const k = await issue(A2, 6, { mode: 'bin', state: 1, dur: 1000 });
 const kr = await ack(A2, k, 'exploded', Date.now());
 // ── Held and running ────────────────────────────────────────────────────────
-const r1 = await issue(A2, 7, { mode: 'pwm', duty: 200, dur: 0 });
+const r1 = await issue(A2, 7, { mode: 'pwm', level: 80, dur: 0 });
 await ack(A2, r1, 'started', Date.now() - 1500);
 await adminPool.query(`UPDATE commands SET started_at = now() - interval '1.5 seconds' WHERE cid = $1`, [r1]);
 // ── Lost 'started' ack: only completed arrives ──────────────────────────────
@@ -171,7 +175,7 @@ check('A actuator name joined', R(a).actuatorName === 'Output 1' && R(a).nodeId 
 
 check('B held run ended by Stop: stopped, complete', R(b1).result === 'stopped' && R(b1).complete === true, JSON.stringify(R(b1)));
 check('B on-time = start→stop on node clock (45000)', R(b1).ranMs === 45000 && R(b1).ranSource === 'node clock', `${R(b1).ranMs}`);
-check('B duty 128 → 50 %', R(b1).duty === 128 && R(b1).dutyPct === 50 && R(b1).mode === 'pwm');
+check('B level 50 % at 100 Hz → corrected duty 120 sent, level and freq kept', R(b1).duty === 120 && R(b1).levelPct === 50 && R(b1).freq === 100 && R(b1).mode === 'pwm');
 check('B ended by the stop command', R(b1).endedByCid === b2 && R(b1).endedAt != null);
 check('B issued on the edge by Bob', R(b1).issuedBy === 'Bob Designer' && R(b1).issuedVia === 'edge');
 check('B stop row: kind stop, done', R(b2).kind === 'stop' && R(b2).result === 'done' && R(b2).complete === true && R(b2).ranMs == null);

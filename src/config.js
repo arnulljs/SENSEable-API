@@ -101,6 +101,16 @@ export async function readMapProfiles(client, { tenantSlug = null } = {}) {
     updatedAt: new Date(r.updated_at).toISOString(),
   }));
 }
+
+// Global settings (migration 032). driverDelayUs is the driver module's
+// turn-off delay used by the PWM duty correction; the dashboard needs it to
+// show each frequency's output range, and the command path to correct duty.
+export async function readSettings(client) {
+  const { rows } = await client.query(
+    "SELECT value #>> '{}' AS v FROM settings WHERE key = 'driver_delay_us'");
+  const d = rows.length ? Number(rows[0].v) : NaN;
+  return { driverDelayUs: Number.isFinite(d) ? d : null };
+}
 // ═══ MIRROR END config-reads ═══
 
 // ═══ MIRROR BEGIN config-writes-1 ═══ byte-identical copy in SENSEable-API src/config.js;

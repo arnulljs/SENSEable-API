@@ -163,17 +163,35 @@ for (const slug of ['aquatech', 'llba']) {
   await same('map-profiles', 'readMapProfiles', slug);
 }
 
-console.log('── PWM frequency is reflected optimistically, like the cloud ────');
-await sql(`INSERT INTO actuators(tenant_id, device_id, actuator_code, name, port, channel, gpio, mode)
-           SELECT d.tenant_id, d.device_id, 'out1', 'Output 1', 'OUT1', 0, 4, 'pwm'
-             FROM devices d WHERE d.node_id=$1 ON CONFLICT DO NOTHING`, [NID]).catch((e) => console.log('   (actuator insert:', e.message, ')'));
-// actuators are cached at boot; the fixture node is new, so use one only if hydrated
+console.log('── PWM duty correction (guide 2026-12-02) ────────────────────────');
+const st = await api('GET', '/settings', { tenant: 'aquatech' });
+ok(st.status === 200 && st.body?.driverDelayUs === 327, 'GET /settings gives the driver delay (327 µs)', st);
+ok(JSON.stringify(st.body) === JSON.stringify(await cloudRead('readSettings', 'aquatech')), 'settings: edge answer is identical to the cloud\'s');
 const dv = (await api('GET', '/devices', { tenant: 'aquatech' })).body.find((d) => d.id === DEV);
 if (dv?.actuators?.length) {
-  const cmd = await api('POST', '/commands', { tenant: 'aquatech', body: { deviceId: DEV, action: 'actuate', actuatorId: 'out1', mode: 'pwm', duty: 77, freq: 10, dur: 0 } });
-  const a = (await api('GET', '/devices', { tenant: 'aquatech' })).body.find((d) => d.id === DEV).actuators.find((x) => x.id === 'out1');
-  ok(cmd.body?.envelope?.freq === 10 && a?.freq === 10, 'command carries freq 10 and the output shows 10 at once', { env: cmd.body?.envelope, a });
-} else console.log('  SKIP  actuator not in the edge cache (provisioned after boot)');
+  const act = dv.actuators[0].id;
+  const cmd = await api('POST', '/commands', { tenant: 'aquatech', body: { deviceId: DEV, action: 'actuate', actuatorId: act, mode: 'pwm', level: 50, freq: 100, dur: 0, driverDelayUs: 0 } });
+  ok(cmd.status === 201 && cmd.body?.envelope?.duty === 120 && cmd.body.envelope.freq === 100 && cmd.body.levelPct === 50,
+    '50 % at 100 Hz is sent as duty 120 with freq 100 (a delay in the request is ignored)', cmd.body?.envelope);
+  const row = (await sql('SELECT level_pct, payload FROM commands WHERE cid = $1', [cmd.body?.cid]))[0];
+  ok(Number(row?.level_pct) === 50 && row?.payload?.duty === 120, 'the command row keeps the requested level and the duty sent', row);
+  const a = (await api('GET', '/devices', { tenant: 'aquatech' })).body.find((d) => d.id === DEV).actuators.find((x) => x.id === act);
+  ok(a?.levelPct === 50 && a?.duty === 120 && a?.freq === 100, 'the output shows level 50 %, duty 120 at 100 Hz at once', a);
+  const h = (await api('GET', `/actuations?device=${encodeURIComponent(DEV)}&limit=5`, { tenant: 'aquatech' })).body?.actuations?.find((r) => r.cid === cmd.body?.cid);
+  ok(h?.levelPct === 50 && h?.freq === 100 && h?.duty === 120, 'actuation history shows level, frequency and duty sent', h);
+  for (const [body, re, m] of [
+    [{ mode: 'pwm', duty: 128, freq: 100 }, /output level in percent/, 'a raw duty is refused (400)'],
+    [{ mode: 'pwm', level: 50 }, /Frequency must be/, 'a PWM command without freq is refused (400)'],
+    [{ mode: 'pwm', level: 5, freq: 200 }, /below the minimum of 7\.0% at 200 Hz/, 'a level below the floor is refused with the minimum (400)'],
+  ]) {
+    const r = await api('POST', '/commands', { tenant: 'aquatech', body: { deviceId: DEV, action: 'actuate', actuatorId: act, dur: 0, ...body } });
+    ok(r.status === 400 && re.test(r.body?.error ?? ''), m, r);
+  }
+  const stop = await api('POST', '/commands', { tenant: 'aquatech', body: { deviceId: DEV, action: 'actuate', actuatorId: act, mode: 'pwm', state: 0, level: 0, freq: 100, dur: 0 } });
+  ok(stop.status === 201 && stop.body.envelope.duty === 0 && stop.body.envelope.state === 0, 'stop sends duty 0 with the state:0 guard', stop.body?.envelope);
+  const bin = await api('POST', '/commands', { tenant: 'aquatech', body: { deviceId: DEV, action: 'actuate', actuatorId: act, mode: 'bin', state: 1, dur: 0 } });
+  ok(bin.status === 201 && bin.body.envelope.duty === undefined && bin.body.envelope.freq === undefined, 'binary: no correction, no duty, no freq', bin.body?.envelope);
+} else console.log('  SKIP  no actuator in the edge cache (provisioned after boot)');
 
 await db.end(); await app.end();
 console.log(`\n${fail ? 'FAIL' : 'PASS'}  ${pass} passed, ${fail} failed`);
