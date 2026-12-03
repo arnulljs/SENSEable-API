@@ -64,7 +64,7 @@ const BOB = { name: 'Bob Designer', role: 'designer', via: 'edge' };
 // the builder corrects the duty for the driver delay (migration 032).
 async function issue(d, port, out, issuer = ALICE) {
   const pwm = out.mode === 'pwm';
-  const params = pwm ? { port, freq: 100, driverDelayUs: 327, ...out } : { port, ...out };
+  const params = pwm ? { port, freq: 100, driverDelayUs: 327, minOffUs: 180, ...out } : { port, ...out };
   const env = buildCommand('actuate', { tid: store.tenants[d.tenantId].mqttTid, nid: d.nodeId }, params);
   await recordCommand(d, env, issuer, pwm ? out.level : null);
   return env.cid;

@@ -102,14 +102,21 @@ export async function readMapProfiles(client, { tenantSlug = null } = {}) {
   }));
 }
 
-// Global settings (migration 032). driverDelayUs is the driver module's
-// turn-off delay used by the PWM duty correction; the dashboard needs it to
-// show each frequency's output range, and the command path to correct duty.
+// Global settings (migrations 032, 033). driverDelayUs is the driver module's
+// turn-off delay used by the PWM duty correction; minOffUs is the shortest
+// off-time at which the load still switches fully off, which caps the level.
+// The dashboard needs both to show each frequency's range, the command path to
+// correct and clamp.
 export async function readSettings(client) {
   const { rows } = await client.query(
-    "SELECT value #>> '{}' AS v FROM settings WHERE key = 'driver_delay_us'");
-  const d = rows.length ? Number(rows[0].v) : NaN;
-  return { driverDelayUs: Number.isFinite(d) ? d : null };
+    "SELECT key, value #>> '{}' AS v FROM settings WHERE key IN ('driver_delay_us', 'min_off_us')");
+  const num = (k) => {
+    const r = rows.find((x) => x.key === k);
+    const n = r ? Number(r.v) : NaN;
+    return Number.isFinite(n) ? n : null;
+  };
+  // Missing or invalid → null; the command builder then refuses PWM.
+  return { driverDelayUs: num('driver_delay_us'), minOffUs: num('min_off_us') };
 }
 // ═══ MIRROR END config-reads ═══
 

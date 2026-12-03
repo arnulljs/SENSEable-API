@@ -187,9 +187,9 @@ if (cloud?.settings && edge?.settings) {
     res('FAIL', 'global settings differ between Supabase and the laptop DB', [
       ...diff.map((k) => `${k}: Supabase ${cloud.settings[k] ?? '(missing)'}, laptop ${edge.settings[k] ?? '(missing)'}`),
       'change it on Supabase only; the sync worker copies it to the laptop within one pass']);
-  } else if (!cloud.settings.driver_delay_us) {
-    res('FAIL', 'driver_delay_us is missing from the settings table: PWM commands will be refused');
-  } else res('PASS', `settings identical (driver_delay_us = ${cloud.settings.driver_delay_us} µs)`);
+  } else if (['driver_delay_us', 'min_off_us'].some((k) => cloud.settings[k] == null)) {
+    res('FAIL', 'driver_delay_us or min_off_us is missing from the settings table: PWM commands will be refused');
+  } else res('PASS', `settings identical (driver_delay_us = ${cloud.settings.driver_delay_us} µs, min_off_us = ${cloud.settings.min_off_us} µs)`);
 }
 try { const h = new URL(EDGE_ENV.MQTT_LOCAL_URL ?? '').hostname; out(`        local broker host: ${h || '(not set)'}`); } catch { out('        local broker host: (not set)'); }
 for (const f of fs.readdirSync(API_DIR).filter((f) => /^\.env.*\.bak/.test(f))) {
@@ -343,7 +343,7 @@ try {
   const edgeB = await import(pathToFileURL(path.join(API_DIR, 'src', 'commands.js')).href);
   const cloudB = await import(pathToFileURL(path.join(WEB_DIR, 'api', '_commands.js')).href);
   const ctx = { tid: 't-1', nid: 'NODE-ABCDEF' };
-  const D = { driverDelayUs: 327 };
+  const D = { driverDelayUs: 327, minOffUs: 180 };
   const cases = [
     ['actuate', { port: 1, mode: 'bin', state: 1, dur: 0 }],
     ['actuate', { port: 'OUT3', mode: 'pwm', level: 50, freq: 100, dur: 5000, ...D }],
@@ -355,6 +355,9 @@ try {
     ['actuate', { port: 2, mode: 'pwm', level: 50, ...D }],
     ['actuate', { port: 2, mode: 'pwm', duty: 128, freq: 100, ...D }],
     ['actuate', { port: 2, mode: 'pwm', level: 50, freq: 100 }],
+    ['actuate', { port: 2, mode: 'pwm', level: 95, freq: 500, ...D }],
+    ['actuate', { port: 2, mode: 'pwm', level: 50, freq: 100, driverDelayUs: 327 }],
+    ['actuate', { port: 2, mode: 'pwm', level: 50, freq: 1000, driverDelayUs: 327, minOffUs: 700 }],
     ['actuate', { port: 4, mode: 'bin', state: 0, freq: 10 }],
     ['actuate', { port: 9, mode: 'bin', state: 1 }],
     ['bus_recovery', { busId: 1 }],

@@ -86,30 +86,50 @@ function delayUs(driverDelayUs) {
   }
   return d;
 }
+// Shortest load off-time per cycle at which the load still switches fully off
+// (the `min_off_us` setting, 180 µs measured 2026-12-03). 0 = no cap.
+function offUs(minOffUs) {
+  const m = Number(minOffUs);
+  if (minOffUs == null || !Number.isInteger(m) || m < 0 || m > 1000) {
+    throw new Error('min_off_us setting is missing or invalid');
+  }
+  return m;
+}
 export const pwmOffsetPct = (freqHz, driverDelayUs) => delayUs(driverDelayUs) * freqHz / 10000;
 // Lowest non-zero output reachable at this frequency.
 export const pwmFloorPct = (freqHz, driverDelayUs) => pwmOffsetPct(freqHz, driverDelayUs) + DUTY_STEP_PCT;
-// Above this the off-pulse nears the turn-off ramp and accuracy degrades.
-export const pwmTopPct = (freqHz, driverDelayUs) => 100 - pwmOffsetPct(freqHz, driverDelayUs);
+// Highest output below steady-on at which the load still switches fully off.
+export const pwmCapPct = (freqHz, minOffUs) => 100 - offUs(minOffUs) * freqHz / 10000;
+// The limits as shown and enforced: the minimum rounds UP and the maximum DOWN
+// to one decimal, so both are always reachable (cap spec 2026-12-03).
+export const pwmMinShown = (freqHz, driverDelayUs) => Math.ceil(pwmFloorPct(freqHz, driverDelayUs) * 10 - 1e-9) / 10;
+export const pwmMaxShown = (freqHz, minOffUs) => Math.floor(pwmCapPct(freqHz, minOffUs) * 10 + 1e-9) / 10;
+
+// The level actually used for a target: 0 (off) and 100 (steady on) as asked,
+// anything between clamped into [min, max] for the frequency. Throws when the
+// settings leave no usable range at this frequency.
+export function pwmLevel(targetPct, freqHz, driverDelayUs, minOffUs) {
+  if (targetPct <= 0) return 0;
+  if (targetPct >= 100) return 100;
+  const min = pwmMinShown(freqHz, driverDelayUs);
+  const max = pwmMaxShown(freqHz, minOffUs);
+  if (min > max) {
+    throw new Error(`PWM is not usable at ${freqHz} Hz with the current driver settings. Choose a lower frequency.`);
+  }
+  return Math.min(max, Math.max(min, targetPct));
+}
 
 // Target % at the load → the 0..255 count to send. 0 = off, 100 = steady on
-// (no switching, so no delay); below the floor is physically unreachable.
+// (no switching, so no delay). Takes an already clamped level (pwmLevel).
 export function pwmDutyCount(targetPct, freqHz, driverDelayUs) {
   if (targetPct <= 0) return 0;
   if (targetPct >= 100) return 255;
-  const floor = pwmFloorPct(freqHz, driverDelayUs);
-  if (targetPct < floor) {
-    // Shown rounded UP, so the minimum quoted is always accepted.
-    const min = (Math.ceil(floor * 10 - 1e-9) / 10).toFixed(1);
-    throw new Error(`Output level ${targetPct}% is below the minimum of ${min}% at ${freqHz} Hz. `
-      + 'Lower the frequency for finer low-end control.');
-  }
   const n = Math.floor((targetPct - pwmOffsetPct(freqHz, driverDelayUs)) * 256 / 100 + 0.5);   // half up
   return Math.min(254, Math.max(1, n));             // 255 means steady on in the firmware
 }
 
 // Branch B — multi-channel actuator driver.
-export function buildActuate({ tid, nid, port, mode, state, duty, level, dur = 0, freq, driverDelayUs, cid, ts }) {
+export function buildActuate({ tid, nid, port, mode, state, duty, level, dur = 0, freq, driverDelayUs, minOffUs, cid, ts }) {
   const p = parsePortNumber(port);
   if (!Number.isInteger(p) || p < 1 || p > 8) {
     throw new Error('port must map to OUT1..OUT8 (integer 1..8)');
@@ -152,7 +172,9 @@ export function buildActuate({ tid, nid, port, mode, state, duty, level, dur = 0
     if (freq == null || freq === '' || !Number.isInteger(f) || f < 10 || f > 1000) {
       throw new Error('Frequency must be a whole number between 10 and 1000 Hz');
     }
-    cmd.duty = pwmDutyCount(lv, f, driverDelayUs);
+    // Outside the usable range the level is clamped to its limits, the same
+    // as the dashboard form, so nothing past them reaches the node.
+    cmd.duty = pwmDutyCount(pwmLevel(lv, f, driverDelayUs, minOffUs), f, driverDelayUs);
     cmd.freq = f;
     // Forward an explicit state:0 in PWM mode: the firmware treats it as an
     // unconditional STOP regardless of duty. Only 0 is forwarded — a PWM "on"

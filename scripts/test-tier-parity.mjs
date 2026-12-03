@@ -182,10 +182,16 @@ if (dv?.actuators?.length) {
   for (const [body, re, m] of [
     [{ mode: 'pwm', duty: 128, freq: 100 }, /output level in percent/, 'a raw duty is refused (400)'],
     [{ mode: 'pwm', level: 50 }, /Frequency must be/, 'a PWM command without freq is refused (400)'],
-    [{ mode: 'pwm', level: 5, freq: 200 }, /below the minimum of 7\.0% at 200 Hz/, 'a level below the floor is refused with the minimum (400)'],
   ]) {
     const r = await api('POST', '/commands', { tenant: 'aquatech', body: { deviceId: DEV, action: 'actuate', actuatorId: act, dur: 0, ...body } });
     ok(r.status === 400 && re.test(r.body?.error ?? ''), m, r);
+  }
+  // Outside the usable range the level is clamped, never sent as asked (cap spec 2026-12-03).
+  for (const [level, freq, want, duty] of [[95, 500, 91, 191], [5, 200, 7, 1]]) {
+    const r = await api('POST', '/commands', { tenant: 'aquatech', body: { deviceId: DEV, action: 'actuate', actuatorId: act, mode: 'pwm', level, freq, dur: 0 } });
+    const got = (await api('GET', '/devices', { tenant: 'aquatech' })).body?.find?.((d) => d.id === DEV)?.actuators?.find((x) => x.id === act);
+    ok(r.status === 201 && r.body?.envelope?.duty === duty && got?.levelPct === want,
+      `${level}% at ${freq} Hz is clamped to ${want}% (duty ${duty}) and shown as ${want}%`, [r.status, r.body?.envelope?.duty, got?.levelPct]);
   }
   const stop = await api('POST', '/commands', { tenant: 'aquatech', body: { deviceId: DEV, action: 'actuate', actuatorId: act, mode: 'pwm', state: 0, level: 0, freq: 100, dur: 0 } });
   ok(stop.status === 201 && stop.body.envelope.duty === 0 && stop.body.envelope.state === 0, 'stop sends duty 0 with the state:0 guard', stop.body?.envelope);

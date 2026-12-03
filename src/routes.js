@@ -27,7 +27,7 @@ import {
 import { ingestTelemetry, ingestDiscovery, ingestAck, refreshAll } from './ingest.js';
 import { fitLinear } from './calibration.js';
 import * as cfg from './config.js';
-import { buildCommand, cmdTopic, CHIP_ADDRS } from './commands.js';
+import { buildCommand, cmdTopic, CHIP_ADDRS, pwmLevel } from './commands.js';
 import { publishCommand, getMqttStats } from './mqtt.js';
 import { markPublished, getDispatchStats } from './dispatch.js';
 import { broadcastDevices, getRealtimeStats } from './realtime.js';
@@ -360,10 +360,12 @@ router.post('/commands', wrap(async (req, res) => {
     if (!act) return res.status(404).json({ error: `unknown actuator '${req.body.actuatorId}'` });
     params.port = act.port; // 'OUT1' → builder parses to int
   }
-  // PWM duty correction: a PWM actuate is built from the operator's level and
-  // the driver delay in the settings table (synced from the cloud).
+  // PWM duty correction and cap: a PWM actuate is built from the operator's
+  // level, the driver delay and the minimum off-time in the settings table
+  // (synced from the cloud).
   const pwm = action === 'actuate' && String(params.mode ?? '').toLowerCase() === 'pwm';
-  if (pwm) params.driverDelayUs = (await cfg.readSettings(adminPool)).driverDelayUs;
+  const settings = pwm ? await cfg.readSettings(adminPool) : null;
+  if (pwm) Object.assign(params, settings);
 
   let envelope;
   try {
@@ -376,7 +378,8 @@ router.post('/commands', wrap(async (req, res) => {
   // it for the actuation history. The edge has no per-user sign-in (it trusts
   // x-tenant-id on the LAN), so the name is what the dashboard reports and is
   // marked via 'edge'; the cloud tier takes it from the verified session.
-  const levelPct = pwm ? Number(params.level) : null;
+  // The level actually sent: the operator's, clamped to the usable range.
+  const levelPct = pwm ? pwmLevel(Number(params.level), envelope.freq, settings.driverDelayUs, settings.minOffUs) : null;
   const record = await recordCommand(dev, envelope, {
     name: headerText(req, 'x-user-name'),
     role: headerText(req, 'x-user-role'),
