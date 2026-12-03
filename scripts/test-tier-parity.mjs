@@ -105,6 +105,27 @@ ok(xc.status === 404, 'llba cannot command an AquaTech node (404)', xc);
 const xa = await api('POST', '/notifications/read-all', { tenant: 'llba' });
 const aquaUnread = await sql(`SELECT count(*)::int n FROM notifications WHERE NOT is_read AND tenant_id=$1`, [await tid('aquatech')]);
 ok(xa.status === 201 && aquaUnread[0].n === 1, "llba 'mark all read' leaves AquaTech's notifications unread", { xa, aquaUnread });
+const aquaId = (await sql(`SELECT notification_id AS id FROM notifications WHERE tenant_id=$1 LIMIT 1`, [await tid('aquatech')]))[0].id;
+const xd = await api('POST', '/notifications/bulk', { tenant: 'llba', body: { ids: [aquaId], action: 'delete' } });
+const aquaLeft = await sql(`SELECT deleted_at FROM notifications WHERE notification_id=$1`, [aquaId]);
+ok(xd.body?.changed === 0 && aquaLeft[0].deleted_at === null, "llba cannot delete AquaTech's notification", { xd, aquaLeft });
+const badIds = await api('POST', '/notifications/bulk', { tenant: 'aquatech', body: { ids: ['x'], action: 'delete' } });
+const badAction = await api('POST', '/notifications/bulk', { tenant: 'aquatech', body: { ids: [aquaId], action: 'drop' } });
+ok(badIds.status === 400 && badAction.status === 400, 'bulk refuses bad ids and unknown actions (400)', [badIds.status, badAction.status]);
+
+console.log('── delete and mark read from the Notifications page ──────────────');
+{
+  const t = await tid('aquatech');
+  const ids = (await sql(`INSERT INTO notifications(tenant_id,type,title,message) VALUES ($1,'fault','del-a','x'),($1,'info','del-b','x') RETURNING notification_id AS id`, [t])).map((r) => String(r.id));
+  const r1 = await api('POST', '/notifications/bulk', { tenant: 'aquatech', body: { ids: [ids[1]], action: 'read' } });
+  const r2 = await api('POST', '/notifications/bulk', { tenant: 'aquatech', body: { ids: [ids[0]], action: 'delete' } });
+  const edgeList = (await api('GET', '/notifications', { tenant: 'aquatech' })).body;
+  const cloudList = await cloudRead('readNotifications', 'aquatech');
+  ok(r1.body?.changed === 1 && r2.body?.changed === 1, 'bulk read and bulk delete each change one row', [r1.body, r2.body]);
+  ok(!edgeList.some((n) => n.id === ids[0]) && !cloudList.some((n) => n.id === ids[0]), 'a deleted notification is gone from both tiers\' lists');
+  ok(edgeList.find((n) => n.id === ids[1])?.read === true && Number.isFinite(edgeList.find((n) => n.id === ids[1])?.createdAt),
+    'marked read, and carries createdAt for filtering', edgeList.find((n) => n.id === ids[1]));
+}
 
 console.log('── a row written by the other tier (sync) shows up immediately ────');
 await sql(`INSERT INTO calibration_formulas(tenant_id,label,expression) VALUES ($1,'from-cloud','x+1')`, [await tid('llba')]);

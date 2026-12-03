@@ -490,6 +490,46 @@ async function pullQueue(table, meta, q) {
   return total;
 }
 
+// ── Notification state (migration 034) ──────────────────────────────────────
+// Notifications replicate as an append-only queue (above), so a row is copied
+// once and never again: marking it read or deleting it on one tier would stay
+// on that tier. This pass carries those two facts across, both ways, matched by
+// event_uid. Both only ever move one way (unread → read, kept → deleted), so
+// merging is a plain OR / COALESCE: no conflicts, nothing can be undone by an
+// older copy. The keyset watermark (updated_at, event_uid) keeps "mark all as
+// read", which gives hundreds of rows the same timestamp, from being cut at a
+// batch boundary. An applied change bumps the destination's updated_at, so the
+// other direction sees it once next pass and finds nothing left to change.
+async function syncNotificationState(src, dest, wmKey) {
+  const wm = await getWatermark(wmKey);
+  let at = wm.last_synced_at ?? '-infinity';
+  let key = wm.last_synced_key ?? '00000000-0000-0000-0000-000000000000';
+  let total = 0;
+  for (;;) {
+    const { rows } = await src.query(
+      `SELECT event_uid::text AS u, is_read AS r, deleted_at AS d, updated_at::text AS t
+         FROM notifications
+        WHERE (is_read OR deleted_at IS NOT NULL)
+          AND (updated_at, event_uid) > ($1::timestamptz, $2::uuid)
+        ORDER BY updated_at, event_uid LIMIT $3`, [at, key, BATCH]);
+    if (!rows.length) break;
+    if (!DRY) {
+      const { rowCount } = await dest.query(
+        `UPDATE notifications n
+            SET is_read = n.is_read OR v.r, deleted_at = COALESCE(n.deleted_at, v.d)
+           FROM unnest($1::uuid[], $2::boolean[], $3::timestamptz[]) AS v(u, r, d)
+          WHERE n.event_uid = v.u
+            AND ((v.r AND NOT n.is_read) OR (v.d IS NOT NULL AND n.deleted_at IS NULL))`,
+        [rows.map((r) => r.u), rows.map((r) => r.r), rows.map((r) => r.d)]);
+      total += rowCount;
+    }
+    ({ t: at, u: key } = rows[rows.length - 1]);
+    await setWatermark(wmKey, { at, key, added: 0 });
+    if (rows.length < BATCH) break;
+  }
+  return total;
+}
+
 // ── One full pass ───────────────────────────────────────────────────────────
 // ── Deletions (migration 012) ───────────────────────────────────────────────
 // Upserts cannot express "this row is gone", so edge-side deletes are recorded
@@ -593,6 +633,15 @@ async function runOnce() {
     }
   }
 
+  try {
+    const n = await syncNotificationState(localPool, cloudPool, 'state:notifications');
+    moved += n;
+    if (n) log(`  ↑ notification read/deleted: ${n} row(s)${DRY ? ' (dry-run)' : ''}`);
+  } catch (err) {
+    failures.push(`notification state: ${err.message}`);
+    log(`  notification state: FAILED — ${err.message}`);
+  }
+
   // ── DOWN: mirror what the cloud ingested while this edge was not listening ─
   // Skipped entirely with --no-pull or SYNC_PULL=false, which is the right
   // setting for a deployment still running edge-primary.
@@ -616,6 +665,17 @@ async function runOnce() {
         await setWatermark(`down:${name}`, { error: err.message }).catch(() => {});
         log(`  ↓ ${name}: FAILED — ${err.message}`);
       }
+    }
+  }
+
+  if (PULL) {
+    try {
+      const n = await syncNotificationState(cloudPool, localPool, 'down:state:notifications');
+      moved += n;
+      if (n) log(`  ↓ notification read/deleted: ${n} row(s)${DRY ? ' (dry-run)' : ''}`);
+    } catch (err) {
+      failures.push(`down:notification state: ${err.message}`);
+      log(`  ↓ notification state: FAILED — ${err.message}`);
     }
   }
 

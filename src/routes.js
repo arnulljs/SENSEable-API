@@ -125,6 +125,7 @@ router.get('/devices', (req, res) => {
 router.get('/notifications', scoped(cfg.readNotifications));
 router.post('/notifications/read-all', scoped(cfg.markAllNotificationsRead));
 router.post('/notifications/:id/read', scoped(cfg.markNotificationRead));
+router.post('/notifications/bulk', scoped(cfg.updateNotifications));
 
 router.get('/formulas', scoped(cfg.readFormulas));
 router.post('/formulas/fit', (req, res) => {

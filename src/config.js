@@ -22,18 +22,19 @@ const nodeIdOf = (deviceId) => String(deviceId ?? '').split(':').slice(1).join('
 // ═══ MIRROR BEGIN config-reads ═══ byte-identical copy in SENSEable-API src/config.js;
 // scripts/drift-check.mjs fails if the two differ. Edit both or neither.
 export async function readNotifications(client, { tenantSlug = null } = {}) {
-  const filter = tenantSlug ? 'WHERE t.slug = $1' : '';
+  const filter = tenantSlug ? 'AND t.slug = $1' : '';
   const params = tenantSlug ? [tenantSlug] : [];
   const { rows } = await client.query(`
     SELECT n.notification_id, n.type, n.title, n.message, n.is_read,
            n.created_at, t.slug
     FROM notifications n JOIN tenants t ON t.tenant_id = n.tenant_id
-    ${filter}
+    WHERE n.deleted_at IS NULL ${filter}
     ORDER BY n.created_at DESC`, params);
   return rows.map((n) => ({
     id: n.notification_id, tenantId: n.slug, type: n.type,
     title: n.title, message: n.message,
     time: fmtTs(new Date(n.created_at)), read: n.is_read,
+    createdAt: new Date(n.created_at).getTime(),   // for filtering and sorting
   }));
 }
 
@@ -134,6 +135,25 @@ export const markNotificationRead = async (client, { id }) => {
     'UPDATE notifications SET is_read = true WHERE notification_id = $1', [id]);
   if (!rowCount) throw bad(404, 'not found');
   return { ok: true };
+};
+
+// Several notifications at once: { ids: [...], action: 'read' | 'delete' }.
+// Delete marks the row (deleted_at) rather than removing it, so the sync worker
+// can carry the deletion to the other tier; reads skip marked rows.
+export const updateNotifications = async (client, { body }) => {
+  const { ids, action } = body ?? {};
+  if (!Array.isArray(ids) || !ids.length || ids.length > 5000
+      || !ids.every((i) => Number.isSafeInteger(Number(i)) && Number(i) > 0)) {
+    throw bad(400, 'ids must be a list of notification ids');
+  }
+  const sql = action === 'read'
+    ? 'UPDATE notifications SET is_read = true WHERE notification_id = ANY($1::bigint[]) AND NOT is_read'
+    : action === 'delete'
+      ? 'UPDATE notifications SET deleted_at = now(), is_read = true WHERE notification_id = ANY($1::bigint[]) AND deleted_at IS NULL'
+      : null;
+  if (!sql) throw bad(400, "action must be 'read' or 'delete'");
+  const { rowCount } = await client.query(sql, [ids.map(Number)]);
+  return { ok: true, changed: rowCount };
 };
 
 // ── Calibration formulas ────────────────────────────────────────────────────
