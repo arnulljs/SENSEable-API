@@ -218,9 +218,10 @@ export async function hydrate({ lite = false } = {}) {
 
   // Actuators (node-level siblings of modules — LEDC outputs, not I2C).
   const { rows: acts } = await adminPool.query(`
-    SELECT a.*, d.node_id, t.slug FROM actuators a
+    SELECT a.*, lc.level_pct, d.node_id, t.slug FROM actuators a
     JOIN devices d ON d.device_id = a.device_id
     JOIN tenants t ON t.tenant_id = a.tenant_id
+    ${ACTUATOR_LEVEL_JOIN}
     -- ORDER BY is not cosmetic here. Without it Postgres returns heap order,
     -- and an UPDATE rewrites the row to the end of the heap — so commanding
     -- OUT1 made it jump to the bottom of the Control page on the next hydrate.
@@ -870,6 +871,17 @@ export async function refreshRouting() {
 // memory here, reconcile saw the firmware report DISABLED, decided that was
 // drift, and re-enabled it — undoing the operator's change. Re-reading config
 // on a timer, and before reconcile acts, keeps memory in step with the database.
+// The level the operator asked for, from each output's latest command that
+// wasn't refused (alias lc). Never from actuators.level_pct: that row is
+// rewritten by acks, the node's reports and the tier sync, any of which can
+// carry an older copy. Same query in SENSEable api/_read.js (attachActuators).
+const ACTUATOR_LEVEL_JOIN = `LEFT JOIN LATERAL (
+      SELECT c.level_pct FROM commands c
+      WHERE c.device_id = a.device_id AND c.action = 'actuate'
+        AND c.port = CASE WHEN a.port ~ '^OUT[1-8]$' THEN substring(a.port from 4)::smallint END
+        AND c.status NOT IN ('failed', 'error', 'expired', 'rejected')
+      ORDER BY c.created_at DESC LIMIT 1) lc ON true`;
+
 export async function refreshConfig() {
   const { rows } = await adminPool.query(`
     SELECT p.port_id, p.enabled, p.disabled_reason, p.label, p.unit,
@@ -908,6 +920,18 @@ export async function refreshConfig() {
       }
     }
   }
+
+  // Commands sent from the cloud reach this database through the sync, never
+  // through this process, so pick up their level here.
+  const { rows: levels } = await adminPool.query(`
+    SELECT a.device_id, a.actuator_code, lc.level_pct FROM actuators a
+    ${ACTUATOR_LEVEL_JOIN}`);
+  const lv = new Map(levels.map((r) => [`${r.device_id}:${r.actuator_code}`, r.level_pct]));
+  for (const d of store.devices)
+    for (const a of d.actuators ?? []) {
+      const k = `${d._uuid}:${a.id}`;
+      if (lv.has(k)) a.levelPct = lv.get(k) == null ? null : Number(lv.get(k));
+    }
 }
 
 // ── NODE-TENANT-OVERRIDE: node tenant assignments (migration 011) ───────────

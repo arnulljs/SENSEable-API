@@ -18,7 +18,7 @@ process.env.AUTO_PROVISION = 'false';
 process.env.MQTT_URL = '';            // never publish anything
 
 const { adminPool, pool, withTenant, drainWrites } = await import('../db/pool.js');
-const { store, hydrate, recordCommand, setActuatorAck } = await import('../src/store.js');
+const { store, hydrate, recordCommand, setActuatorAck, refreshConfig } = await import('../src/store.js');
 const { ingestAck } = await import('../src/ingest.js');
 const { buildCommand } = await import('../src/commands.js');
 const { readActuations } = await import('../src/actuations.js');
@@ -265,6 +265,29 @@ check('limit capped (5000)', big.length <= 5000);
     [A1._uuid, act.id]));
   check('K stale-cache ack keeps the command (pwm, duty 120, 100 Hz, level 50)',
     k.mode === 'pwm' && k.duty === 120 && k.freq === 100 && k.lp === 50 && k.last_ack === 'started' && k.state === 1, JSON.stringify(k));
+}
+
+// L: the target level survives the actuator row losing it (the tier sync
+// copying up a row without it) on both tiers, and a refused command after it
+// doesn't replace it. Cloud: api/_read.js; edge: the cache via refreshConfig.
+{
+  const act = A1.actuators[0];
+  const port = Number(String(act.port).slice(3));
+  const env = (cid) => ({ t: 'cmd', v: 1, cid, action: 'actuate', port, mode: 'pwm', duty: 120, freq: 100, dur: 0 });
+  await recordCommand(A1, env(`l-ok-${Date.now()}`), {}, 50);
+  await new Promise((r) => setTimeout(r, 20));
+  await recordCommand(A1, env(`l-bad-${Date.now()}`), {}, 80);
+  await adminPool.query(`UPDATE commands SET status='failed' WHERE cid LIKE 'l-bad-%'`);
+  await adminPool.query(`UPDATE actuators SET level_pct=NULL WHERE device_id=$1 AND actuator_code=$2`, [A1._uuid, act.id]);
+  act.levelPct = null;
+  await refreshConfig();
+  const path = await import('node:path'), { pathToFileURL } = await import('node:url');
+  const web = path.resolve(process.env.WEB_REPO ?? '../SENSEable');
+  const { readDevices } = await import(pathToFileURL(path.join(web, 'api', '_read.js')).href);
+  const cloud = (await readDevices(adminPool, { tenantSlug: 'acta-test' }))
+    .find((d) => d.nodeId === A1.nodeId)?.actuators.find((x) => x.id === act.id);
+  check('L target level from the latest accepted command: edge 50, cloud 50',
+    act.levelPct === 50 && cloud?.levelPct === 50, `edge ${act.levelPct} cloud ${cloud?.levelPct}`);
 }
 
 // ── Volume ──────────────────────────────────────────────────────────────────
