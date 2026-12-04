@@ -379,15 +379,16 @@ try {
     diffs.slice(0, 4).map(([a, p]) => `${a} ${JSON.stringify(p)}: edge ${run(edgeB, a, p)} | cloud ${run(cloudB, a, p)}`));
 } catch (e) { res('WARN', `command builders not compared: ${e.message}`); }
 
-// (c) No mock or demo data anywhere the dashboard can reach. It used to seed
-// pages (calibration formulas flashed in before the real ones loaded), list
-// demo log-ins on the sign-in page and preview fabricated command packets.
+// (c) No mock data anywhere the dashboard can reach. It used to seed pages
+// (calibration formulas flashed in before the real ones loaded) and preview
+// fabricated command packets. The sign-in page's "Try a demo account" list is
+// NOT mock data: those are real Supabase accounts, kept on purpose.
 const mockHits = [];
 if (fs.existsSync(path.join(WEB_DIR, 'src', 'mockData.js'))) mockHits.push('SENSEable/src/mockData.js exists');
 const imp = git(WEB_DIR, 'grep', '-n', '-E', "from ['\"].*mockData['\"]", '--', 'src', 'api');
 if (imp) mockHits.push(...imp.split('\n').map((l) => `imports mock data: ${l}`));
 if (fs.existsSync(path.join(API_DIR, 'db', 'seed_hw.sql'))) mockHits.push('db/seed_hw.sql exists (writes fake calibration and map placements)');
-const MOCK_MARKERS = ['mariz@aquatech.ph', 'designer123', 'operator123', '20.0199576', 'Try a demo account', '<resolved server-side>'];
+const MOCK_MARKERS = ['20.0199576', '<resolved server-side>'];
 const assetsDir = path.join(WEB_DIR, 'dist', 'assets');
 const distJs = fs.existsSync(assetsDir) ? fs.readdirSync(assetsDir).filter((f) => f.endsWith('.js')) : [];
 for (const f of distJs) {
@@ -401,7 +402,7 @@ if (distJs.length && !distJs.some((f) => fs.readFileSync(path.join(assetsDir, f)
     'build it with SENSEable/.env present (VITE_SUPABASE_URL, VITE_SUPABASE_PUBLISHABLE_KEY): npm run build');
 }
 if (mockHits.length) res('FAIL', 'mock/demo data can reach the dashboard', mockHits.slice(0, 8));
-else res('PASS', 'no mock or demo data in the dashboard source, build or seeds');
+else res('PASS', 'no mock data in the dashboard source, build or seeds');
 
 // ── Summary ─────────────────────────────────────────────────────────────────
 section('summary');
