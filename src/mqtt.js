@@ -177,7 +177,7 @@ async function route(broker, topic, buf, retained = false) {
   // only for tlm/disco/ack sensor replays.
   if (kind === 'status') {
     stats.received.status = (stats.received.status ?? 0) + 1;
-    const r = await ingestStatus(pkt, { origin }).catch((e) => ({ ok: false, error: e.message }));
+    const r = await ingestStatus(pkt, { origin, retained }).catch((e) => ({ ok: false, error: e.message }));
     if (r?.ok) { checkAllPresence(); broadcastDevices(); }
     else if (r?.error) console.warn(`[mqtt:${name}] ${topic}: ${r.error}`);
     return;

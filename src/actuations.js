@@ -14,7 +14,7 @@ function bad(msg) { const e = new Error(msg); e.status = 400; return e; }
 const iso = (t) => (t ? new Date(t).toISOString() : null);
 const num = (v) => (v == null ? null : Number(v));
 
-export async function readActuations(client, { device, port, since, until, limit } = {}) {
+export async function readActuations(client, { device, port, since, until, limit, offset } = {}) {
   const from = since ? new Date(since) : null;
   const to = until ? new Date(until) : null;
   if ((from && Number.isNaN(from.getTime())) || (to && Number.isNaN(to.getTime()))) {
@@ -31,6 +31,10 @@ export async function readActuations(client, { device, port, since, until, limit
     if (!Number.isInteger(lim) || lim < 1) throw bad('limit must be a positive integer');
     lim = Math.min(lim, ACTUATION_LIMIT);
   }
+  // Paging: `offset` skips the newest rows. The history function itself stops
+  // at ACTUATION_LIMIT rows, so pages reach back that far and no further.
+  const off = offset == null || offset === '' ? 0 : Number(offset);
+  if (!Number.isInteger(off) || off < 0) throw bad('offset must be a whole number >= 0');
 
   // A device that is not this org's (or does not exist) must give NO rows,
   // never "all devices": the function treats a NULL device as "every node".
@@ -38,7 +42,7 @@ export async function readActuations(client, { device, port, since, until, limit
   if (device) {
     const nodeId = String(device).includes(':') ? String(device).split(':').slice(1).join(':') : String(device);
     const { rows } = await client.query('SELECT device_id FROM devices WHERE node_id = $1', [nodeId]);
-    if (!rows.length) return { count: 0, actuations: [] };
+    if (!rows.length) return { count: 0, total: 0, offset: off, actuations: [] };
     deviceId = rows[0].device_id;
   }
 
@@ -48,11 +52,22 @@ export async function readActuations(client, { device, port, since, until, limit
     `SELECT h.*, c.level_pct, (c.payload->>'freq')::smallint AS freq
        FROM actuation_history($1, $2, $3, $4, $5) h
        JOIN commands c ON c.command_id = h.command_id
-      ORDER BY h.sent_at DESC, h.cid DESC`,
-    [deviceId, portNo, from ? from.toISOString() : null, to ? to.toISOString() : null, lim]);
+      ORDER BY h.sent_at DESC, h.cid DESC
+      OFFSET $6`,
+    [deviceId, portNo, from ? from.toISOString() : null, to ? to.toISOString() : null,
+     Math.min(off + lim, ACTUATION_LIMIT), off]);
+  // One history row per actuate command (actuation_history's base set), so the
+  // total is a plain count over the same filters.
+  const { rows: [{ n: total }] } = await client.query(
+    `SELECT count(*)::int AS n FROM commands
+      WHERE action = 'actuate'
+        AND ($1::uuid IS NULL OR device_id = $1) AND ($2::int IS NULL OR port = $2)
+        AND created_at >= coalesce($3::timestamptz, '-infinity')
+        AND created_at <= coalesce($4::timestamptz, 'infinity')`,
+    [deviceId, portNo, from ? from.toISOString() : null, to ? to.toISOString() : null]);
 
   return {
-    count: rows.length,
+    count: rows.length, total, offset: off,
     actuations: rows.map((r) => ({
       id: r.command_id,
       cid: r.cid,

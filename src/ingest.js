@@ -205,6 +205,14 @@ export async function ingestTelemetry(pkt, opts = {}) {
 
   const now = Date.now();
   node.lastSeen = now;
+  // Live telemetry proves the node is up, whatever a will said: the will belongs
+  // to ONE broker connection, and the node may be reporting through the other
+  // broker (cloud ↔ on-site failover). Without this an offline will kept the
+  // node Offline while its boards showed fresh readings.
+  if (node.lwtOnline === false) {
+    node.lwtOnline = true;
+    persistLwt(node, true).catch((e) => console.error('[ingest] persist lwt failed:', e.message));
+  }
   // Live packets say which interface the node is on NOW; persistDeviceState
   // below writes it with the rest of the device row.
   if (net) node.commMode = COMM_MODE[net];
@@ -546,6 +554,14 @@ export async function ingestStatus(pkt, opts = {}) {
     return { ok: false, error: `status must be 'online' or 'offline', got '${pkt.status}'` };
   }
   const online = raw === 'online';
+  // A RETAINED 'offline' is old news, not a disconnect happening now. A will is
+  // per broker: a node that moved to the on-site broker leaves 'offline'
+  // retained on the cloud one, and every (re)subscribe replayed it here and
+  // pinned the node Offline while it reported normally through the local
+  // broker. A disconnect that happens while we are subscribed arrives live
+  // (retain flag 0); a node that died while we were away is caught by the
+  // staleness sweep. The Lambda drops every retained status the same way.
+  if (opts.retained && !online) return { ok: true, ignored: 'retained offline (replay, not a live disconnect)' };
 
   // Never provisions (same as config): status is retained, and on a tenant
   // change the node leaves a retained 'offline' on the OLD tenant's topic. With
